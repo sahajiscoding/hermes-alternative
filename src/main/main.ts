@@ -1,279 +1,203 @@
-import { app, BrowserWindow, ipcMain, shell, dialog } from 'electron'
-import path from 'path'
-import fs from 'fs'
-import { fileURLToPath } from 'url'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, powerSaveBlocker, safeStorage, shell } from 'electron'
+import fs from 'node:fs'
+import path from 'node:path'
 import electronUpdater from 'electron-updater'
-import { localServer } from './server.js'
-import { sleepPrevention } from './power.js'
-import { credentialVault } from './agent/vault.js'
-import { agentTools } from './agent/tools.js'
+import type { AppEvent, Settings } from '../shared/types.js'
+import { createApi, eventForPhone } from './api.js'
+import { CredentialStore } from './chat/credentials.js'
+import type { Fetch } from './chat/providers.js'
+import { ChatService } from './chat/service.js'
+import { ChatStore } from './chat/store.js'
+import { PhoneServer } from './phone/server.js'
+import { Updater, type Installer } from './updater.js'
 
-const { autoUpdater } = electronUpdater as any
+const UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000
+const rendererDir = path.join(app.getAppPath(), 'dist')
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
+// Unlike Node's own fetch, this respects Windows' proxy settings and trusted certificates.
+// Without it, nothing loads behind an office proxy or an antivirus that scans HTTPS.
+const systemFetch: Fetch = (url, init) => net.fetch(url as string, init)
 
 let mainWindow: BrowserWindow | null = null
 
-/**
- * Locate the built renderer entry point.
- *
- * The compiled main process lives in `<app root>/dist-electron/main`, so the
- * renderer can be reached with `../../dist/index.html` in both dev and a
- * packaged asar. We still probe a couple of candidates and verify the file
- * exists, because a single wrong `..` used to leave the window completely
- * blank with no visible error.
- */
-function resolveRendererIndex(): { file: string | null; looked: string[] } {
-  const looked = [
-    path.join(app.getAppPath(), 'dist', 'index.html'),
-    path.join(__dirname, '..', '..', 'dist', 'index.html'),
-  ]
-  for (const candidate of looked) {
-    if (fs.existsSync(candidate)) return { file: candidate, looked }
+function start(): void {
+  const dataDir = path.join(app.getPath('userData'), 'data')
+  // 1.0.x kept API keys here, encrypted with nothing more than the PC and user name.
+  fs.rmSync(path.join(app.getPath('userData'), 'vault.enc'), { force: true })
+  const store = new ChatStore(dataDir)
+
+  const emit = (event: AppEvent) => {
+    mainWindow?.webContents.send('hermes:event', event)
+    const phoneEvent = eventForPhone(event)
+    if (phoneEvent) phone.broadcast(phoneEvent)
+    keepAwake(chat.busy || phone.connected)
   }
-  return { file: null, looked }
+
+  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch)
+  const updater = new Updater(app.getVersion(), createInstaller(), (update) => emit({ type: 'update', update }), systemFetch)
+  const phone = new PhoneServer({
+    dataDir,
+    rendererDir,
+    call: (method, args) => api.fromPhone(method, args),
+    onChange: (state) => emit({ type: 'phone', phone: state }),
+  })
+  const api = createApi({ store, chat, updater, phone: () => phone, onSettings })
+
+  async function onSettings(settings: Settings, patch: Partial<Settings>): Promise<void> {
+    if (patch.theme) nativeTheme.themeSource = settings.theme
+    emit({ type: 'settings', settings })
+    if (patch.phoneAccess === true) await phone.start()
+    if (patch.phoneAccess === false) await phone.stop()
+  }
+
+  ipcMain.handle('hermes:call', async (event, method: string, args: unknown[]) => {
+    // Only the app's own page may call in, never a frame inside it.
+    if (event.sender !== mainWindow?.webContents || event.senderFrame?.parent) return { error: 'Not allowed.' }
+    try {
+      return { value: await api.fromDesktop(method, args) }
+    } catch (error) {
+      return { error: (error as Error).message }
+    }
+  })
+
+  nativeTheme.themeSource = store.settings.theme
+  void createWindow()
+  void chat.refreshAllModels()
+  if (store.settings.phoneAccess) void phone.start()
+
+  const backgroundCheck = () => {
+    if (store.settings.autoCheckUpdates) void updater.check({ background: true })
+  }
+  setTimeout(backgroundCheck, 3000)
+  setInterval(backgroundCheck, UPDATE_INTERVAL_MS)
+
+  app.on('second-instance', () => {
+    if (mainWindow?.isMinimized()) mainWindow.restore()
+    mainWindow?.focus()
+  })
+  app.on('activate', () => {
+    if (!mainWindow) void createWindow()
+  })
+  app.on('before-quit', () => chat.shutdown())
 }
 
-function buildErrorMessage(title: string, detail: string, looked: string[] = []): string {
-  const lookedHtml = looked.length
-    ? `<p>The app looked for the UI at:</p><pre>${looked.join('\n')}</pre>`
-    : ''
-  return `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html>
-<html><head><meta charset="utf-8"><title>${title}</title></head>
-<body style="margin:0;padding:40px;background:#090d16;color:#f8fafc;font-family:Segoe UI,system-ui,sans-serif;line-height:1.5">
-  <h1 style="margin:0 0 12px;font-size:20px">${title}</h1>
-  <p style="color:#94a3b8;max-width:70ch">${detail}</p>
-  ${lookedHtml}
-  <p style="color:#94a3b8">Try reinstalling the app, or run <code style="color:#22c55e">npm run build</code> then <code style="color:#22c55e">npm start</code> from the project folder.</p>
-</body></html>`)}`
-}
-
-
-async function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1320,
-    height: 880,
-    minWidth: 1024,
-    minHeight: 700,
-    backgroundColor: '#090d16',
-    title: 'Hermes Alternative',
-    titleBarStyle: 'default',
+async function createWindow(): Promise<void> {
+  const window = new BrowserWindow({
+    width: 1240,
+    height: 840,
+    minWidth: 720,
+    minHeight: 560,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#090d16' : '#ffffff',
+    title: 'Hermes',
+    autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, '../preload/preload.js'),
-      sandbox: false,
-      nodeIntegration: false,
+      preload: path.join(import.meta.dirname, '../preload/preload.cjs'),
+      sandbox: true,
       contextIsolation: true,
+      nodeIntegration: false,
     },
   })
+  mainWindow = window
+  window.on('closed', () => {
+    mainWindow = null
+  })
 
-  // Open external links in default OS browser
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+  const openOutside = (url: string) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+  }
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    openOutside(url)
     return { action: 'deny' }
   })
+  window.webContents.on('will-navigate', (event, url) => {
+    if (url === window.webContents.getURL()) return
+    event.preventDefault()
+    openOutside(url)
+  })
+  // Electron has no right-click menu of its own.
+  window.webContents.on('context-menu', (_event, { editFlags, isEditable, selectionText, misspelledWord, dictionarySuggestions }) => {
+    const suggestions = misspelledWord
+      ? dictionarySuggestions.map((word) => ({ label: word, click: () => window.webContents.replaceMisspelling(word) }))
+      : []
+    if (isEditable) {
+      Menu.buildFromTemplate([
+        ...suggestions,
+        ...(suggestions.length > 0 ? [{ type: 'separator' as const }] : []),
+        { role: 'cut', enabled: editFlags.canCut },
+        { role: 'copy', enabled: editFlags.canCopy },
+        { role: 'paste', enabled: editFlags.canPaste },
+        { type: 'separator' },
+        { role: 'selectAll' },
+      ]).popup({ window })
+    } else if (selectionText.trim()) {
+      Menu.buildFromTemplate([{ role: 'copy' }]).popup({ window })
+    }
+  })
+  window.webContents.on('preload-error', (_event, file, error) => {
+    fail(`The app couldn’t connect to its own window (${path.basename(file)}).`, error)
+  })
 
-  // Start the embedded local server (Sesori API + mobile companion)
-  await localServer.start()
-
-  // Load the built renderer or Vite dev server
-  const isDev = !app.isPackaged && process.env.NODE_ENV !== 'production'
+  const devServer = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL
   try {
-    if (isDev && process.env.VITE_DEV_SERVER_URL) {
-      await mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL)
-    } else {
-      const { file, looked } = resolveRendererIndex()
-      if (!file) {
-        const message = 'The application UI (dist/index.html) could not be found.'
-        console.error(`[Renderer] ${message}\n${looked.join('\n')}`)
-        await mainWindow.loadURL(buildErrorMessage('Hermes could not load its interface', message, looked))
-        dialog.showErrorBox('Hermes could not start', `${message}\n\nSearched:\n${looked.join('\n')}`)
-      } else {
-        await mainWindow.loadFile(file)
+    if (devServer) return await window.loadURL(devServer)
+    const page = path.join(rendererDir, 'index.html')
+    if (!fs.existsSync(page)) throw new Error(`Missing file: ${page}`)
+    await window.loadFile(page)
+  } catch (error) {
+    fail('The interface couldn’t be loaded.', error)
+  }
+}
+
+/** A blank window tells nobody anything, so failures get said out loud. */
+function fail(message: string, error: unknown): void {
+  console.error(`[main] ${message}`, error)
+  dialog.showErrorBox('Hermes couldn’t start', `${message}\n\n${String(error)}\n\nReinstalling the app usually fixes this.`)
+}
+
+/** Null for the portable build and for dev runs. Neither can replace itself. */
+function createInstaller(): Installer | null {
+  if (!app.isPackaged || process.platform !== 'win32' || process.env.PORTABLE_EXECUTABLE_FILE) return null
+  const { autoUpdater } = electronUpdater
+  autoUpdater.autoDownload = false
+  autoUpdater.autoInstallOnAppQuit = true
+  // Without a listener, a failed check would surface as an uncaught exception.
+  autoUpdater.on('error', (error) => console.error('[updater]', error.message))
+  return {
+    check: async () => {
+      const result = await autoUpdater.checkForUpdates()
+      return result?.isUpdateAvailable ? result.updateInfo.version : null
+    },
+    download: async (onProgress) => {
+      const report = ({ percent }: { percent: number }) => onProgress(percent)
+      autoUpdater.on('download-progress', report)
+      try {
+        await autoUpdater.downloadUpdate()
+      } finally {
+        autoUpdater.off('download-progress', report)
       }
-    }
-  } catch (err: any) {
-    const message = err?.message || String(err)
-    console.error('[Renderer] Failed to load the interface:', err)
-    try {
-      await mainWindow.loadURL(
-        buildErrorMessage('Hermes could not load its interface', message)
-      )
-    } catch {
-      dialog.showErrorBox('Hermes could not start', message)
-    }
-  }
-
-  // By default, activate sleep prevention while app is active
-  sleepPrevention.enable('Hermes Desktop Agent Running')
-
-  mainWindow.on('closed', () => {
-    mainWindow = null
-    sleepPrevention.disable()
-  })
-}
-
-// Auto-updater setup
-function setupAutoUpdater() {
-  if (app.isPackaged) {
-    autoUpdater.autoDownload = false
-    autoUpdater.autoInstallOnAppQuit = true
-
-    autoUpdater.on('checking-for-update', () => {
-      mainWindow?.webContents.send('update-status', { status: 'checking' })
-    })
-
-    autoUpdater.on('update-available', (info: any) => {
-      mainWindow?.webContents.send('update-status', { 
-        status: 'available', 
-        version: info.version,
-        releaseNotes: info.releaseNotes 
-      })
-    })
-
-    autoUpdater.on('update-not-available', () => {
-      mainWindow?.webContents.send('update-status', { status: 'not-available' })
-    })
-
-    autoUpdater.on('error', (err: any) => {
-      console.error('Auto-updater error:', err)
-      mainWindow?.webContents.send('update-status', { 
-        status: 'error', 
-        error: err.message 
-      })
-    })
-
-    autoUpdater.on('download-progress', (progress: any) => {
-      mainWindow?.webContents.send('update-download-progress', progress)
-    })
-
-    autoUpdater.on('update-downloaded', (info: any) => {
-      mainWindow?.webContents.send('update-status', { 
-        status: 'downloaded', 
-        version: info.version 
-      })
-    })
-
-    // Check for updates on startup (after window loads)
-    setTimeout(() => {
-      autoUpdater.checkForUpdates()
-    }, 3000)
-
-    // Check for updates every 4 hours
-    setInterval(() => {
-      autoUpdater.checkForUpdates()
-    }, 4 * 60 * 60 * 1000)
+    },
+    install: () => autoUpdater.quitAndInstall(true, true),
   }
 }
 
-// IPC Handlers
-ipcMain.handle('get-server-info', async () => {
-  return localServer.getServerDetails()
-})
-
-ipcMain.handle('get-network-interfaces', async () => {
-  return localServer.getNetworkInterfaces()
-})
-
-ipcMain.handle('set-primary-ip', async (_event, ip: string) => {
-  localServer.setLanIp(ip)
-  return { success: true, ip }
-})
-
-ipcMain.handle('rotate-pin', async () => {
-  const pin = localServer.rotatePin()
-  return { pin }
-})
-
-ipcMain.handle('get-registered-devices', async () => {
-  return localServer.getRegisteredDevices()
-})
-
-ipcMain.handle('revoke-device', async (_event, id: string) => {
-  return localServer.revokeDevice(id)
-})
-
-ipcMain.handle('set-sleep-prevention', async (_event, enable: boolean) => {
-  enable ? sleepPrevention.enable('User toggle in dashboard') : sleepPrevention.disable()
-  return sleepPrevention.getStatus()
-})
-
-ipcMain.handle('get-sleep-prevention', async () => {
-  return sleepPrevention.getStatus()
-})
-
-ipcMain.handle('save-vault-keys', async (_event, keys: Record<string, string>) => {
-  credentialVault.saveKeys(keys)
-  return { success: true }
-})
-
-ipcMain.handle('load-vault-keys', async () => {
-  return credentialVault.loadKeys()
-})
-
-ipcMain.handle('run-tool', async (_event, toolName: string, args: any) => {
-  switch (toolName) {
-    case 'run_command':
-      return await agentTools.runCommand(args.command)
-    case 'read_file':
-      return agentTools.readFile(args.path)
-    case 'write_file':
-      return agentTools.writeFile(args.path, args.content)
-    case 'edit_file':
-      return agentTools.editFile(args.path, args.target, args.replacement)
-    case 'list_dir':
-      return agentTools.listDir(args.path)
-    default:
-      return { success: false, output: '', error: `Unknown tool: ${toolName}` }
+/** Stops the PC from sleeping mid-reply or while a phone is using it. */
+let blocker: number | null = null
+function keepAwake(needed: boolean): void {
+  if (needed && blocker === null) {
+    blocker = powerSaveBlocker.start('prevent-app-suspension')
+  } else if (!needed && blocker !== null) {
+    powerSaveBlocker.stop(blocker)
+    blocker = null
   }
-})
+}
 
-ipcMain.handle('execute-terminal', async (_event, command: string) => {
-  return await agentTools.runCommand(command, (chunk) => {
-    mainWindow?.webContents.send('terminal-chunk', chunk)
+// Two copies would overwrite each other's files, so a second launch focuses the first.
+if (app.requestSingleInstanceLock()) {
+  app.setAppUserModelId('com.hermes.alternative')
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
   })
-})
-
-// Auto-updater IPC handlers
-ipcMain.handle('check-for-updates', async () => {
-  if (!app.isPackaged) return { success: false, error: 'Not available in development' }
-  try {
-    const result = await autoUpdater.checkForUpdates()
-    return { success: true, updateInfo: result?.updateInfo }
-  } catch (err: any) {
-    return { success: false, error: err.message }
-  }
-})
-
-ipcMain.handle('download-update', async () => {
-  if (!app.isPackaged) return { success: false, error: 'Not available in development' }
-  try {
-    await autoUpdater.downloadUpdate()
-    return { success: true }
-  } catch (err: any) {
-    return { success: false, error: err.message }
-  }
-})
-
-ipcMain.handle('install-update', async () => {
-  if (!app.isPackaged) return { success: false, error: 'Not available in development' }
-  autoUpdater.quitAndInstall(true, true)
-  return { success: true }
-})
-
-app.whenReady().then(async () => {
-  await createWindow()
-  setupAutoUpdater()
-
-  app.on('activate', async () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      await createWindow()
-    }
-  })
-})
-
-app.on('window-all-closed', () => {
-  sleepPrevention.disable()
-  if (process.platform !== 'darwin') {
-    app.quit()
-  }
-})
+  void app.whenReady().then(start)
+} else {
+  app.quit()
+}

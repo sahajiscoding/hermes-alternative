@@ -1,7 +1,7 @@
 {
   "name": "hermes-alternative",
-  "version": "1.0.0",
-  "description": "Desktop Coding Agent with BYOK, Sesori-compatible Mobile Control, and Win32 Sleep Prevention",
+  "version": "1.1.0",
+  "description": "Desktop AI chat for Windows. Bring your own API keys or run local models.",
   "author": "sahajiscoding",
   "main": "dist-electron/main/main.js",
   "type": "module",
@@ -11,37 +11,44 @@
   "scripts": {
     "dev": "vite",
     "build:web": "vite build",
-    "build": "tsc && vite build && tsc -p tsconfig.electron.json",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build": "tsc && vite build && npm run build:electron",
+    "test": "npm run build:electron && node --test test/*.test.mjs",
+    "test:electron": "node test/electron-smoke.mjs",
     "start": "electron .",
-    "app:dev": "node scripts/dev.mjs",
+    "app:dev": "npm run build:electron && node scripts/dev.mjs",
     "dist:win": "npm run build && electron-builder --win nsis --publish=never",
-    "dist:portable": "npm run build && electron-builder --win portable",
+    "dist:portable": "npm run build && electron-builder --win portable --publish=never",
     "dist:all": "npm run build && electron-builder --win --publish=never"
   },
   "dependencies": {
-    "@fastify/cors": "^10.0.2",
     "@fastify/static": "^10.1.7",
     "@fastify/websocket": "^11.0.2",
-    "clsx": "^2.1.1",
     "electron-updater": "^6.8.9",
-    "fastify": "^5.2.1",
-    "lucide-react": "^1.16.0",
-    "qrcode": "^1.5.4",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "tailwind-merge": "^3.0.2",
-    "ws": "^8.18.1"
+    "fastify": "^5.2.1"
   },
   "devDependencies": {
+    "@fontsource-variable/ibm-plex-sans": "^5.3.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@tailwindcss/vite": "^4.0.9",
     "@types/node": "^22.13.9",
     "@types/qrcode": "^1.5.5",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
-    "@types/ws": "^8.5.14",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^4.3.4",
+    "clsx": "^2.1.1",
     "electron": "^45.0.0",
-    "electron-builder": "^27.0.0-alpha.11",
+    "electron-builder": "^26.18.0",
+    "lucide-react": "^1.16.0",
+    "qrcode": "^1.5.4",
+    "radix-ui": "^1.9.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.1",
+    "tailwind-merge": "^3.0.2",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
     "vite": "^6.2.0"
@@ -50,37 +57,49 @@
     "appId": "com.hermes.alternative",
     "productName": "Hermes Alternative",
     "directories": {
-      "output": "dist-pack"
+      "output": "dist-pack",
+      "buildResources": "resources"
     },
     "win": {
       "target": [
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         },
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
-      "sign": false
+      "icon": "resources/icon.ico"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "artifactName": "Hermes-Alternative-Setup-${version}.${ext}"
     },
     "publish": {
       "provider": "github",
       "owner": "sahajiscoding",
       "repo": "hermes-alternative"
     },
-    "fileOptions": {
-      "files": [
-        "dist/**/*",
-        "dist-electron/**/*"
-      ]
+    "portable": {
+      "artifactName": "Hermes-Alternative-Portable-${version}.${ext}"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*"
+    ]
+  },
+  "overrides": {
+    "electron-updater": {
+      "semver": "^7.8.6"
     }
   }
 }

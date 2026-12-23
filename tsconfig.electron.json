@@ -6,10 +6,14 @@
     "skipLibCheck": true,
     "strict": true,
     "outDir": "dist-electron",
-    "baseUrl": ".",
-    "paths": {
-      "@/*": ["src/renderer/*"]
-    }
+    "rootDir": "src",
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src/main/**/*", "src/preload/**/*"]
+  "include": [
+    "src/main/**/*",
+    "src/preload/**/*",
+    "src/shared/**/*"
+  ]
 }

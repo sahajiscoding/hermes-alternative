@@ -1,53 +1,74 @@
-# Hermes Alternative - Autonomous Desktop Coding Agent
+# Hermes Alternative
 
-Hermes Alternative is an autonomous desktop coding agent built for Windows with bring-your-own-key (BYOK) multi-provider support, an embedded local server implementing the **Sesori API specification** for remote smartphone control and native Win32 **sleep prevention**
+An AI chat app for Windows that uses your own API keys, or models running on your PC.
 
----
+![A chat in Hermes](src/renderer/assets/app-dark.png)
 
-## Features
+## Install
 
-1. **Standalone Windows `.exe` Installer**: Packaged with NSIS via `electron-builder`.
-2. **Bring Your Own Key (BYOK) Vault**:
-   - OpenAI, Anthropic, Google Gemini, Groq, OpenRouter, DeepSeek, and Local Ollama / vLLM.
-   - Encrypted locally on your machine with Windows DPAPI.
-   - One-click `.env` export and download.
-3. **Remote Smartphone Control (Sesori API)**:
-   - Exposes an embedded Fastify server on your local Wi-Fi network (`http://192.168.x.x:4152`).
-   - Pairs securely via 6-digit PIN and dynamic QR code.
-   - Full duplex WebSocket stream for real-time thoughts, tool execution, and approval prompts.
-4. **Win32 Sleep Prevention Engine**:
-   - Calls `kernel32.dll!SetThreadExecutionState` (`ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED`).
-   - Automatically keeps your desktop awake while background agent tasks run or while phone sessions are active.
-5. **Agndex Developer Dashboard**:
-   - Sleek Apple-calibrated UI with dark/light themes, project indexes, resource tracking, and agent session inspector.
+Download the newest version from the [release page](https://github.com/sahajiscoding/hermes-alternative/releases/latest):
 
----
+- `Hermes-Alternative-Setup-<version>.exe` installs the app and can update itself.
+- `Hermes-Alternative-Portable-<version>.exe` runs without installing. It tells you about new versions, but you download them yourself.
 
-## Quick Start
+The files aren't signed with a paid certificate, so Windows may warn you. Choose **More info**, then **Run anyway**.
 
-### 1. Development Mode
+Coming from 1.0.x? Those versions can't update themselves, so download this one by hand once and add your API keys again.
+
+## What it does
+
+- Streams replies, with formatted text, highlighted code and copy buttons. You can stop a reply, try again (with another model if you like) or edit an earlier message.
+- Keeps your chats: search, rename, pin and delete.
+- Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, and any server with an OpenAI-style API. The model list always comes from the provider.
+- Has four modes, which change the instructions sent to the model: Standard, Anti-slop, Six angles and Crash-out. You can also write instructions of your own for every chat.
+- Checks for updates when it starts and every four hours. You decide when to download and restart. Turn it off, or check by hand, under **Settings → Updates**.
+- Opens on your phone over Wi-Fi.
+
+It only chats. It doesn't read your files or run commands.
+
+## Your data
+
+- Chats and settings are in `%APPDATA%\hermes-alternative\data`. There is no account and no telemetry.
+- API keys are encrypted with Windows DPAPI through Electron's `safeStorage`. They stay in the main process and are never shown to the window or your phone.
+- Messages go straight from your PC to the provider you picked. With Ollama they don't leave it.
+- The update check asks `api.github.com` for the newest release.
+
+## Use it on your phone
+
+1. Put the phone on the same Wi-Fi as your PC.
+2. Open **Settings → Phone** and turn it on. If Windows asks about the firewall, allow private networks.
+3. Scan the code and tap **Pair this phone**.
+
+A PIN pairs one phone, then changes. Phones can chat, but can't see keys or change settings. The connection is plain HTTP on your local network, so leave this off on public Wi-Fi.
+
+## Build it yourself
+
+Needs [Node.js](https://nodejs.org) 22.12 or newer.
+
 ```bash
-# Install dependencies
 npm install
-
-# Start Vite dev server and launch Electron
-npm run app:dev
+npm run app:dev    # start the app with live reload
+npm run dist:win   # build the installer into dist-pack/
 ```
 
-### 2. Building Standalone Desktop App (.exe)
+| Command | What it does |
+| --- | --- |
+| `npm test` | Tests chat, updates, phone access and the preload script |
+| `npm run test:electron` | Starts the real app and checks its window (after `npm run build`) |
+| `npm run dist:portable` | Builds the portable `.exe` |
+| `npm run build:web` | Builds the download page, which Vercel deploys |
+
+`src/main` is the Electron main process, `src/renderer` the interface (desktop window, phone page and download page), and `src/shared/types.ts` the contract between them.
+
+## Release a version
+
 ```bash
-# Compile TypeScript and Vite assets
-npm run build
-
-# Package Windows NSIS installer
-npm run dist:win
+git tag v1.2.0
+git push origin v1.2.0
 ```
-The installer executable is generated inside `dist-pack/`.
 
----
+The release workflow takes the version from the tag, runs the tests, builds both files and publishes them with `latest.yml`. Installed copies read that file to update themselves, so don't remove it from a release.
 
-## Connecting from Your Smartphone
-1. Connect your iPhone or Android phone to the same Wi-Fi network as your PC.
-2. In the desktop app, click **Pair Phone** or navigate to **Mobile Companion**.
-3. Scan the QR code with your phone camera, or open your mobile browser to `http://<YOUR_PC_LAN_IP>:4152/mobile`.
-4. Enter the 6-digit PIN to authenticate and start controlling agent tasks!
+## License
+
+[MIT](LICENSE)
