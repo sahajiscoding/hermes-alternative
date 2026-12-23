@@ -40,7 +40,6 @@ async function setup(t) {
 async function open(base, token) {
   const socket = new WebSocket(`${base.replace('http', 'ws')}/api/socket`)
   const messages = []
-  const waiting = new Map()
   let next = 0
   const closed = new Promise((resolve) => socket.addEventListener('close', (event) => resolve(event.code)))
   await new Promise((resolve) => socket.addEventListener('open', resolve))
@@ -49,14 +48,19 @@ async function open(base, token) {
       const message = JSON.parse(data)
       messages.push(message)
       if (message.ready) resolve(true)
-      waiting.get(message.id)?.(message)
     }),
   )
   if (token !== undefined) socket.send(JSON.stringify({ token }))
   const call = (method, ...args) =>
     new Promise((resolve) => {
       const id = ++next
-      waiting.set(id, resolve)
+      const onMessage = ({ data }) => {
+        const message = JSON.parse(data)
+        if (message.id !== id) return
+        socket.removeEventListener('message', onMessage)
+        resolve(message)
+      }
+      socket.addEventListener('message', onMessage)
       socket.send(JSON.stringify({ id, method, args }))
     })
   return { socket, messages, closed, ready, call }
