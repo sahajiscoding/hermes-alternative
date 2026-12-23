@@ -1,26 +1,30 @@
-import React from 'react'
-import ReactDOM from 'react-dom/client'
-import HermesApp from './demo'
-import LandingPage from './landing-page'
-import { MobileApp } from './mobile/mobile-app'
+import { StrictMode, Suspense, lazy } from 'react'
+import { createRoot } from 'react-dom/client'
+import { desktopClient } from './client'
 import './index.css'
 
-// The same renderer bundle powers three surfaces:
-// - Electron desktop app -> full agent dashboard
-// - Phone browser at /mobile -> mobile companion
-// - Website (Vercel) -> download landing page only
-const isDesktop = typeof window !== 'undefined' && Boolean((window as any).electron)
-const isMobileCompanion =
-  typeof window !== 'undefined' && window.location.pathname.startsWith('/mobile')
+const ChatApp = lazy(() => import('./chat/chat-app'))
+const PhoneApp = lazy(() => import('./phone/phone-app'))
+const LandingPage = lazy(() => import('./landing-page'))
+
+// One bundle, three places: the desktop window, a paired phone at /mobile, and the website.
+const client = window.hermes && desktopClient(window.hermes)
+const onPhone = !client && window.location.pathname.startsWith('/mobile')
+if (client || onPhone) document.documentElement.dataset.surface = 'app'
+
+// 1.0.x also kept API keys here, as plain text.
+localStorage.removeItem('hermes_byok_vault')
 
 function Root() {
-  if (isDesktop) return <HermesApp />
-  if (isMobileCompanion) return <MobileApp />
+  if (client) return <ChatApp client={client} />
+  if (onPhone) return <PhoneApp />
   return <LandingPage />
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <Root />
-  </React.StrictMode>
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <Suspense>
+      <Root />
+    </Suspense>
+  </StrictMode>,
 )

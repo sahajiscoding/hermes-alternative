@@ -1,178 +1,133 @@
-import { DownloadIcon, DeveloperIcon, GithubIcon, MonitorIcon, ShieldIcon, CpuIcon, ZapIcon } from './components/agndex/icons'
+import { useEffect, useState } from 'react'
+import icon from './assets/icon.svg'
+import dark from './assets/app-dark.png'
+import light from './assets/app-light.png'
 
-const EXE_DOWNLOAD_URL = 'https://github.com/sahajiscoding/hermes-alternative/releases/latest/download/Hermes-Alternative-Setup-1.0.0.exe'
-const PORTABLE_DOWNLOAD_URL = 'https://github.com/sahajiscoding/hermes-alternative/releases/latest/download/Hermes-Alternative-1.0.0.exe'
-const GITHUB_REPO_URL = 'https://github.com/sahajiscoding/hermes-alternative'
+const REPO = 'sahajiscoding/hermes-alternative'
+const REPO_URL = `https://github.com/${REPO}`
+
+interface Download {
+  url: string
+  size: string
+}
+
+interface Release {
+  version: string
+  installer?: Download
+  portable?: Download
+}
+
+/** File names contain the version, so ask GitHub which ones are current. */
+async function latestRelease(): Promise<Release> {
+  const response = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
+  if (!response.ok) throw new Error(`GitHub answered ${response.status}`)
+  const { tag_name, assets } = (await response.json()) as {
+    tag_name: string
+    assets: { name: string; browser_download_url: string; size: number }[]
+  }
+  const find = (matches: (name: string) => boolean): Download | undefined => {
+    const asset = assets.find(({ name }) => name.endsWith('.exe') && matches(name))
+    return asset && { url: asset.browser_download_url, size: `${Math.round(asset.size / 1_000_000)} MB` }
+  }
+  return {
+    version: tag_name.replace(/^v/, ''),
+    installer: find((name) => /setup/i.test(name)),
+    portable: find((name) => !/setup/i.test(name)),
+  }
+}
+
+const FACTS = [
+  ['Your keys, your models', 'Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter and DeepSeek, plus any server with an OpenAI-style API.'],
+  ['Or nothing leaves your PC', 'Connect Ollama and the model runs on your own machine, offline if you like.'],
+  ['Chats stay with you', 'Conversations are saved on your PC and keys are encrypted by Windows. There is no account and no telemetry.'],
+  ['Four ways to answer', 'Standard replies, design rules against generic pages, a six-angle review, or a mode that tries to break your work.'],
+  ['Pick it up on your phone', 'Scan a code on the same Wi-Fi and carry on from the sofa. Off until you turn it on.'],
+  ['Updates itself', 'The installed app checks for new versions and installs them when you say so.'],
+]
 
 export default function LandingPage() {
+  const [release, setRelease] = useState<Release | null>(null)
+  useEffect(() => {
+    // Without an answer, the buttons still lead to the release page.
+    latestRelease().then(setRelease, () => {})
+  }, [])
+
+  const fallback = `${REPO_URL}/releases/latest`
   return (
-    <div className="min-h-screen w-full bg-background dark:bg-neutral-950 text-foreground dark:text-neutral-50">
-      <main className="w-full max-w-6xl mx-auto px-4 py-16 md:py-24 flex flex-col items-center text-center space-y-12 md:space-y-16">
-      {/* Hero Section */}
-      <section className="space-y-6 max-w-3xl mx-auto px-4">
-        <div className="inline-flex items-center justify-center size-24 rounded-2xl bg-gradient-to-br from-primary/20 via-purple-500/10 to-primary/20 border border-primary/30 text-primary mb-6">
-          <DeveloperIcon className="size-10" />
-        </div>
-        
-        <h1 className="text-4xl md:text-5xl lg:text-6xl font-bold tracking-tight bg-gradient-to-r from-white via-neutral-100 to-primary dark:from-neutral-50 dark:via-neutral-200 dark:to-primary bg-clip-text text-transparent">
-          Hermes Alternative
-        </h1>
-        
-        <p className="text-lg md:text-xl text-muted-foreground dark:text-neutral-400 max-w-2xl mx-auto leading-relaxed">
-          Local-first desktop coding agent. Runs entirely on your machine — no cloud, no telemetry, no account required.
-        </p>
+    <div className="min-h-dvh">
+      <div aria-hidden className="airmail h-2" />
+      <header className="mx-auto flex max-w-6xl items-center gap-3 px-5 py-5 sm:px-8">
+        <img src={icon} alt="" className="size-9" />
+        <span className="text-lg font-semibold">Hermes Alternative</span>
+        <a href={REPO_URL} className="ml-auto text-muted underline-offset-4 hover:text-ink hover:underline">
+          Source code
+        </a>
+      </header>
 
-        {/* Trust indicators */}
-        <div className="flex flex-wrap items-center justify-center gap-4 md:gap-6 mt-8 text-sm text-muted-foreground dark:text-neutral-500">
-          <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-800/50 dark:bg-neutral-800 border border-neutral-700/50">
-            <ShieldIcon className="size-4 text-emerald-500" />
-            <span>100% Local</span>
-          </span>
-          <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-800/50 dark:bg-neutral-800 border border-neutral-700/50">
-            <CpuIcon className="size-4 text-amber-500" />
-            <span>BYOK API Keys</span>
-          </span>
-          <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-800/50 dark:bg-neutral-800 border border-neutral-700/50">
-            <ZapIcon className="size-4 text-violet-500" />
-            <span>Fast & Private</span>
-          </span>
-          <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-800/50 dark:bg-neutral-800 border border-neutral-700/50">
-            <MonitorIcon className="size-4 text-blue-500" />
-            <span>Windows 10/11</span>
-          </span>
-        </div>
-      </section>
-
-      {/* Download Section */}
-      <section className="w-full max-w-3xl px-4">
-        <div className="bg-neutral-900/50 dark:bg-neutral-900/80 border border-neutral-800/50 dark:border-neutral-700 rounded-2xl p-6 md:p-8 space-y-6">
-          <div className="space-y-2 text-center">
-            <h2 className="text-2xl font-semibold">Download for Windows</h2>
-            <p className="text-muted-foreground dark:text-neutral-400">Choose your preferred installation method</p>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {/* Installer */}
-            <a
-              href={EXE_DOWNLOAD_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group flex flex-col items-center gap-3 rounded-xl border border-neutral-800/50 dark:border-neutral-700 p-6 transition-all hover:border-primary/50 hover:bg-primary/5 dark:hover:bg-primary/10"
-            >
-              <div className="flex items-center justify-center size-14 rounded-xl bg-primary/10 dark:bg-primary/20 text-primary group-hover:scale-110 transition-transform">
-                <DownloadIcon className="size-7" />
-              </div>
-              <div className="text-center space-y-1">
-                <h3 className="font-semibold text-lg">Windows Installer</h3>
-                <p className="text-sm text-muted-foreground dark:text-neutral-400">NSIS Setup • Auto-updates</p>
-                <p className="text-xs text-neutral-500 dark:text-neutral-500">~120 MB</p>
-              </div>
-              <span className="text-xs font-medium text-primary/80 dark:text-primary flex items-center gap-1">
-                Download <span className="group-hover:translate-x-1 transition-transform">→</span>
-              </span>
-            </a>
-
-            {/* Portable */}
-            <a
-              href={PORTABLE_DOWNLOAD_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group flex flex-col items-center gap-3 rounded-xl border border-neutral-800/50 dark:border-neutral-700 p-6 transition-all hover:border-primary/50 hover:bg-primary/5 dark:hover:bg-primary/10"
-            >
-              <div className="flex items-center justify-center size-14 rounded-xl bg-neutral-800/50 dark:bg-neutral-800 text-neutral-300 dark:text-neutral-100 group-hover:scale-110 transition-transform">
-                <DownloadIcon className="size-7" />
-              </div>
-              <div className="text-center space-y-1">
-                <h3 className="font-semibold text-lg">Portable Executable</h3>
-                <p className="text-sm text-muted-foreground dark:text-neutral-400">No install • Run anywhere</p>
-                <p className="text-xs text-neutral-500 dark:text-neutral-500">~115 MB</p>
-              </div>
-              <span className="text-xs font-medium text-primary/80 dark:text-primary flex items-center gap-1">
-                Download <span className="group-hover:translate-x-1 transition-transform">→</span>
-              </span>
-            </a>
-          </div>
-
-          <p className="text-xs text-center text-muted-foreground dark:text-neutral-500">
-            By downloading, you agree to the <a href={`${GITHUB_REPO_URL}/blob/main/LICENSE`} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">MIT License</a>.
+      <main className="mx-auto max-w-6xl px-5 pb-20 sm:px-8">
+        <section className="pt-10 sm:pt-16">
+          <h1 className="max-w-2xl text-4xl leading-[1.1] font-semibold tracking-tight text-balance sm:text-5xl">
+            AI chat for Windows that runs on your own keys
+          </h1>
+          <p className="mt-5 max-w-xl text-lg leading-relaxed text-pretty text-muted">
+            Talk to the model you want, pay the provider directly, and keep your conversations on your PC.
           </p>
-        </div>
-      </section>
-
-      {/* Features Section */}
-      <section className="w-full max-w-5xl px-4 space-y-8">
-        <h2 className="text-2xl font-semibold text-center">What you get</h2>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
-          {[
-            {
-              icon: ShieldIcon,
-              color: 'text-emerald-500',
-              title: 'Runs Locally',
-              desc: 'No cloud dependency. Your code never leaves your machine.'
-            },
-            {
-              icon: CpuIcon,
-              color: 'text-amber-500',
-              title: 'Bring Your Own Keys',
-              desc: 'Use your own OpenAI, Anthropic, or local LLM API keys.'
-            },
-            {
-              icon: ZapIcon,
-              color: 'text-violet-500',
-              title: 'Multi-Agent Modes',
-              desc: 'Tournament, Crash-Out Auditor, Web Studio, Agent Terminal.'
-            }
-          ].map((feature, i) => (
-            <div
-              key={i}
-              className="group rounded-xl border border-neutral-800/50 dark:border-neutral-700 p-6 transition-all hover:border-primary/30 hover:bg-neutral-900/30 dark:hover:bg-neutral-800/50"
-            >
-              <div className={`flex items-center justify-center size-12 rounded-xl bg-neutral-800/50 dark:bg-neutral-800 ${feature.color} mb-4 group-hover:scale-105 transition-transform`}>
-                <feature.icon className="size-6" />
-              </div>
-              <h3 className="font-semibold mb-1">{feature.title}</h3>
-              <p className="text-sm text-muted-foreground dark:text-neutral-400">{feature.desc}</p>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* Footer */}
-      <footer className="w-full max-w-3xl px-4 py-8 border-t border-neutral-800/50 dark:border-neutral-700">
-        <div className="flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-muted-foreground dark:text-neutral-500">
-          <p className="text-center sm:text-left">
-            Hermes Alternative • Local-First Desktop Coding Agent
-          </p>
-          <div className="flex items-center gap-4">
-            <a
-              href={GITHUB_REPO_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1.5 hover:text-primary transition-colors"
-            >
-              <GithubIcon className="size-5" />
-              <span>GitHub</span>
+          <div className="mt-8 flex flex-wrap items-center gap-3">
+            <a href={release?.installer?.url ?? fallback} className="rounded-lg bg-blue px-5 py-3 font-medium text-on-blue hover:brightness-110">
+              Download for Windows
             </a>
-            <a
-              href={`${GITHUB_REPO_URL}/releases`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="hover:text-primary transition-colors"
-            >
-              Releases
-            </a>
-            <a
-              href={`${GITHUB_REPO_URL}/blob/main/LICENSE`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="hover:text-primary transition-colors"
-            >
-              License
+            <a href={release?.portable?.url ?? fallback} className="rounded-lg border border-line px-5 py-3 font-medium hover:bg-hover">
+              Portable version
             </a>
           </div>
+          <p className="mt-3 min-h-6 text-sm text-muted">
+            {release && `Version ${release.version}${release.installer ? `, ${release.installer.size}` : ''}. `}
+            Windows 10 or 11, 64-bit. Free and open source.
+          </p>
+        </section>
+
+        <picture>
+          <source srcSet={dark} media="(prefers-color-scheme: dark)" />
+          <img
+            src={light}
+            alt="A chat in Hermes: a question about a search box, answered with a code example"
+            width={2480}
+            height={1560}
+            className="mt-12 h-auto w-full rounded-xl border border-line shadow-2xl shadow-black/15"
+          />
+        </picture>
+
+        <section aria-label="Features" className="mt-20">
+          <dl className="grid gap-x-14 border-t border-line md:grid-cols-2">
+            {FACTS.map(([title, text]) => (
+              <div key={title} className="border-b border-line py-5">
+                <dt className="font-semibold">{title}</dt>
+                <dd className="mt-1 leading-relaxed text-pretty text-muted">{text}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+
+        <section className="mt-14 max-w-2xl">
+          <h2 className="text-xl font-semibold">Windows may warn you the first time</h2>
+          <p className="mt-2 leading-relaxed text-muted">
+            The app isn’t signed with a paid certificate, so SmartScreen can say it protected your PC. Choose “More info”, then
+            “Run anyway”. If you’d rather not, you can{' '}
+            <a href={`${REPO_URL}#build-it-yourself`} className="text-blue underline underline-offset-2">
+              build it from source
+            </a>
+            .
+          </p>
+        </section>
+      </main>
+
+      <footer className="border-t border-line">
+        <div className="mx-auto flex max-w-6xl flex-wrap gap-x-6 gap-y-2 px-5 py-6 text-sm text-muted sm:px-8">
+          <a href={`${REPO_URL}/releases`} className="hover:text-ink">All releases</a>
+          <a href={`${REPO_URL}/issues`} className="hover:text-ink">Report a problem</a>
+          <a href={`${REPO_URL}/blob/main/LICENSE`} className="hover:text-ink">MIT License</a>
         </div>
       </footer>
-      </main>
     </div>
   )
 }
