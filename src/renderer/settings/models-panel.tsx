@@ -1,38 +1,55 @@
-import { useId, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { Check } from 'lucide-react'
-import type { DesktopApi, ProviderState } from '../../shared/types'
+import type { DesktopApi, ProviderId, ProviderState } from '../../shared/types'
+import { PROVIDER_HINTS } from '../lib/providers'
 import { Button, Problem, fieldClass } from '../ui'
 import { useCall } from './settings-dialog'
 
-export function ModelsPanel({ desktop, providers }: { desktop: DesktopApi; providers: ProviderState[] }) {
-  const [editing, setEditing] = useState<string | null>(null)
+interface Props {
+  desktop: DesktopApi
+  providers: ProviderState[]
+  connecting: ProviderId | null
+  onConnected: () => void
+}
+
+export function ModelsPanel({ desktop, providers, connecting, onConnected }: Props) {
+  const [editing, setEditing] = useState<ProviderId | null>(connecting)
+  const list = (entries: ProviderState[]) => (
+    <ul className="divide-y divide-line rounded-xl border border-line">
+      {entries.map((provider) => (
+        <li key={provider.id} className="px-4 py-3">
+          <Provider
+            desktop={desktop}
+            provider={provider}
+            editing={editing === provider.id}
+            onEdit={(open) => setEditing(open ? provider.id : null)}
+            onConnected={onConnected}
+          />
+        </li>
+      ))}
+    </ul>
+  )
+  const connected = providers.filter((provider) => provider.connected)
+  const others = providers.filter((provider) => !provider.connected)
+
   return (
-    <>
-      <p className="mb-2 text-sm leading-relaxed text-muted">
+    <div className="space-y-5">
+      {connected.length > 0 && list(connected)}
+      <p className="text-sm leading-relaxed text-pretty text-muted">
         Keys are encrypted with your Windows account and stay on this PC. Messages go straight from here to the provider,
         which may charge you for them.
       </p>
-      <ul className="divide-y divide-line">
-        {providers.map((provider) => (
-          <li key={provider.id} className="py-3.5">
-            <Provider
-              desktop={desktop}
-              provider={provider}
-              editing={editing === provider.id}
-              onEdit={(open) => setEditing(open ? provider.id : null)}
-            />
-          </li>
-        ))}
-      </ul>
-    </>
+      {others.length > 0 && list(others)}
+    </div>
   )
 }
 
-function Provider({ desktop, provider, editing, onEdit }: {
+function Provider({ desktop, provider, editing, onEdit, onConnected }: {
   desktop: DesktopApi
   provider: ProviderState
   editing: boolean
   onEdit: (open: boolean) => void
+  onConnected: () => void
 }) {
   const refresh = useCall()
   const { name, connected, keyHint, baseUrl, models, error } = provider
@@ -50,7 +67,7 @@ function Provider({ desktop, provider, editing, onEdit }: {
             {name}
             {connected && !error && <Check aria-label="Connected" className="size-4 text-blue" />}
           </p>
-          {connected && <p className="truncate text-sm text-muted">{details.join(', ')}</p>}
+          <p className="truncate text-sm text-muted">{connected ? details.join(', ') : PROVIDER_HINTS[provider.id]}</p>
         </div>
         {!editing &&
           (connected ? (
@@ -76,7 +93,17 @@ function Provider({ desktop, provider, editing, onEdit }: {
           </Button>
         </Problem>
       )}
-      {editing && <CredentialsForm desktop={desktop} provider={provider} onDone={() => onEdit(false)} />}
+      {editing && (
+        <CredentialsForm
+          desktop={desktop}
+          provider={provider}
+          onCancel={() => onEdit(false)}
+          onConnected={() => {
+            onEdit(false)
+            onConnected()
+          }}
+        />
+      )}
     </>
   )
 }
@@ -86,20 +113,31 @@ const ADDRESS_HINT: Partial<Record<ProviderState['id'], string>> = {
   custom: 'http://127.0.0.1:1234/v1',
 }
 
-function CredentialsForm({ desktop, provider, onDone }: { desktop: DesktopApi; provider: ProviderState; onDone: () => void }) {
+function CredentialsForm({ desktop, provider, onCancel, onConnected }: {
+  desktop: DesktopApi
+  provider: ProviderState
+  onCancel: () => void
+  onConnected: () => void
+}) {
   const id = useId()
   const { busy, error, call } = useCall()
   const [key, setKey] = useState('')
   const [baseUrl, setBaseUrl] = useState(provider.baseUrl ?? '')
   const needsUrl = provider.needs !== 'key'
   const needsKey = provider.needs !== 'url'
+  const form = useRef<HTMLFormElement>(null)
+  // Focusing the field only brings the field into view, not the buttons under it.
+  useLayoutEffect(() => {
+    form.current!.scrollIntoView({ block: 'nearest' })
+  }, [])
 
   return (
     <form
-      className="mt-3 space-y-3"
+      ref={form}
+      className="mt-3 scroll-mb-4 space-y-3"
       onSubmit={async (event) => {
         event.preventDefault()
-        if (await call(() => desktop.saveCredentials(provider.id, { key, baseUrl }))) onDone()
+        if (await call(() => desktop.saveCredentials(provider.id, { key, baseUrl }))) onConnected()
       }}
     >
       {needsUrl && (
@@ -145,7 +183,7 @@ function CredentialsForm({ desktop, provider, onDone }: { desktop: DesktopApi; p
             {provider.id === 'ollama' ? 'Download Ollama' : `Get a key from ${provider.name}`}
           </a>
         )}
-        <Button className="ml-auto h-8" onClick={onDone}>
+        <Button className="ml-auto h-8" onClick={onCancel}>
           Cancel
         </Button>
         <Button kind="primary" type="submit" className="h-8" disabled={busy}>

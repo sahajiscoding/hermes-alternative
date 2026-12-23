@@ -18,22 +18,28 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
 
   return (
     <>
-      <Row title="Theme">
-        <div role="radiogroup" aria-label="Theme" className="flex shrink-0 rounded-lg border border-line p-0.5">
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="theme">
+          Theme
+        </p>
+        <div role="radiogroup" aria-labelledby="theme" className="mt-2.5 grid max-w-md grid-cols-3 gap-3">
           {THEMES.map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="radio"
-              aria-checked={settings.theme === id}
-              onClick={() => void call(() => desktop.updateSettings({ theme: id }))}
-              className={cn('rounded-md px-3 py-1 text-sm text-muted hover:text-ink', settings.theme === id && 'bg-hover font-medium text-ink')}
-            >
-              {label}
-            </button>
+            <label key={id} className="group cursor-pointer text-sm">
+              <input
+                type="radio"
+                name="theme"
+                checked={settings.theme === id}
+                onChange={() => void call(() => desktop.updateSettings({ theme: id }))}
+                className="sr-only"
+              />
+              <span className="block overflow-hidden rounded-lg outline-1 outline-line transition-[outline-color] group-hover:outline-muted group-has-checked:outline-2 group-has-checked:outline-offset-2 group-has-checked:outline-blue">
+                <ThemePreview theme={id} />
+              </span>
+              <span className="mt-2 block text-center text-muted group-has-checked:font-medium group-has-checked:text-ink">{label}</span>
+            </label>
           ))}
         </div>
-      </Row>
+      </div>
 
       <form
         className="border-b border-line py-4"
@@ -78,5 +84,34 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
         onClose={() => setConfirming(false)}
       />
     </>
+  )
+}
+
+/** A tiny drawing of the window. "Match Windows" shows half of each. */
+function ThemePreview({ theme }: { theme: Theme }) {
+  const half = (dark: boolean) => {
+    const [ground, surface, line, blue] = dark ? ['#0a0f1b', '#121a2b', '#33415f', '#86abff'] : ['#e7ecf5', '#fbfcfe', '#c5d0e2', '#1d4fd7']
+    return (
+      <>
+        <path fill={ground} d="M0 0h120v72H0z" />
+        <path fill={surface} d="M32 14a5 5 0 0 1 5-5h83v63H32z" />
+        <path fill={line} d="M7 18h18v4H7zM7 27h14v4H7zM7 36h16v4H7zM44 32h48v4H44zM44 40h36v4H44z" />
+        <rect x="80" y="17" width="32" height="9" rx="4" fill={blue} />
+        <rect x="42" y="54" width="70" height="11" rx="4" fill="none" stroke={line} />
+      </>
+    )
+  }
+  return (
+    <svg aria-hidden viewBox="0 0 120 72" className="block w-full">
+      {half(theme === 'dark')}
+      {theme === 'system' && (
+        <>
+          <clipPath id="system-half">
+            <path d="M72 0h48v72H48z" />
+          </clipPath>
+          <g clipPath="url(#system-half)">{half(true)}</g>
+        </>
+      )}
+    </svg>
   )
 }

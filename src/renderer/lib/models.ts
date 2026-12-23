@@ -1,13 +1,28 @@
 import type { ChatMode, ModelRef, ProviderState } from '../../shared/types'
 
-export const MODES: { id: ChatMode; name: string; summary: string }[] = [
-  { id: 'standard', name: 'Standard', summary: 'Plain answers, no extra rules.' },
-  { id: 'larp', name: 'Anti-slop', summary: 'Design and copy rules that keep generated pages from looking generated.' },
-  { id: '67', name: 'Six angles', summary: 'Weighs six perspectives, then gives one answer and shows what it kept.' },
-  { id: 'crash-out', name: 'Crash-out', summary: 'Tries to break your code or plan and reports what actually fails.' },
+export const MODES: { id: ChatMode; name: string; summary: string; placeholder: string }[] = [
+  { id: 'standard', name: 'Standard', summary: 'Plain answers, no extra rules.', placeholder: 'Write a message' },
+  {
+    id: 'larp',
+    name: 'Anti-slop',
+    summary: 'Design and copy rules that avoid the generated look.',
+    placeholder: 'Describe the page or text you want',
+  },
+  {
+    id: '67',
+    name: 'Six angles',
+    summary: 'Six viewpoints weighed into one answer.',
+    placeholder: 'Describe the problem or decision',
+  },
+  {
+    id: 'crash-out',
+    name: 'Crash-out',
+    summary: 'Tries to break your code or plan.',
+    placeholder: 'Paste the code or plan to break',
+  },
 ]
 
-export const modeName = (mode: ChatMode) => MODES.find(({ id }) => id === mode)?.name ?? mode
+export const modeInfo = (mode: ChatMode) => MODES.find(({ id }) => id === mode) ?? MODES[0]
 
 export function modelName(ref: ModelRef, providers: ProviderState[]): string {
   const provider = providers.find(({ id }) => id === ref.provider)

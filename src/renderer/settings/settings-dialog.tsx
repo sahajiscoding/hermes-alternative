@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { Tabs } from 'radix-ui'
-import type { AppState, DesktopApi, PhoneState, UpdateState } from '../../shared/types'
+import { MessageSquareText, RefreshCw, SlidersHorizontal, Smartphone, type LucideIcon } from 'lucide-react'
+import type { AppState, DesktopApi, PhoneState, ProviderId, UpdateState } from '../../shared/types'
 import { cn } from '../lib/utils'
 import { Modal } from '../ui'
 import { GeneralPanel } from './general-panel'
@@ -12,11 +13,11 @@ export type Section = 'models' | 'general' | 'phone' | 'updates'
 
 export type DesktopState = AppState & { update: UpdateState; phone: PhoneState }
 
-const SECTIONS: [Section, string][] = [
-  ['models', 'Models'],
-  ['general', 'General'],
-  ['phone', 'Phone'],
-  ['updates', 'Updates'],
+const SECTIONS: [Section, string, LucideIcon][] = [
+  ['models', 'Models', MessageSquareText],
+  ['general', 'General', SlidersHorizontal],
+  ['phone', 'Phone', Smartphone],
+  ['updates', 'Updates', RefreshCw],
 ]
 
 interface Props {
@@ -25,29 +26,33 @@ interface Props {
   /** Null while the dialog is closed. */
   section: Section | null
   onSection: (section: Section | null) => void
+  /** A provider whose form should already be open. */
+  connecting: ProviderId | null
+  onConnected: () => void
 }
 
-export function SettingsDialog({ desktop, app, section, onSection }: Props) {
+export function SettingsDialog({ desktop, app, section, onSection, connecting, onConnected }: Props) {
   const panels: Record<Section, ReactNode> = {
-    models: <ModelsPanel desktop={desktop} providers={app.providers} />,
+    models: <ModelsPanel desktop={desktop} providers={app.providers} connecting={connecting} onConnected={onConnected} />,
     general: <GeneralPanel desktop={desktop} settings={app.settings} chats={app.conversations.length} />,
     phone: <PhonePanel desktop={desktop} phone={app.phone} enabled={app.settings.phoneAccess} />,
     updates: <UpdatesPanel desktop={desktop} update={app.update} automatic={app.settings.autoCheckUpdates} />,
   }
   return (
-    <Modal title="Settings" open={section !== null} onClose={() => onSection(null)} className="flex h-[40rem] max-w-3xl flex-col overflow-hidden">
+    <Modal title="Settings" open={section !== null} onClose={() => onSection(null)} className="flex h-[42rem] max-w-4xl flex-col overflow-hidden">
       <Tabs.Root
         value={section ?? 'models'}
         onValueChange={(value) => onSection(value as Section)}
         className="mt-3 flex min-h-0 flex-1 flex-col gap-4 sm:flex-row sm:gap-6"
       >
-        <Tabs.List aria-label="Settings" className="flex shrink-0 gap-1 overflow-x-auto sm:w-36 sm:flex-col">
-          {SECTIONS.map(([id, label]) => (
+        <Tabs.List aria-label="Settings" className="flex shrink-0 gap-1 overflow-x-auto sm:w-40 sm:flex-col">
+          {SECTIONS.map(([id, label, Icon]) => (
             <Tabs.Trigger
               key={id}
               value={id}
-              className="rounded-md px-3 py-1.5 text-left text-sm text-muted hover:text-ink data-[state=active]:bg-hover data-[state=active]:font-medium data-[state=active]:text-ink"
+              className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-muted transition-colors hover:text-ink data-[state=active]:bg-hover data-[state=active]:font-medium data-[state=active]:text-ink data-[state=active]:[&_svg]:text-blue"
             >
+              <Icon className="size-4 shrink-0" />
               {label}
             </Tabs.Trigger>
           ))}

@@ -19,6 +19,8 @@ export function Thread({ conversation, providers, onEdit, onRetry }: Props) {
   const content = useRef<HTMLDivElement>(null)
   const following = useRef(true)
   const [away, setAway] = useState(false)
+  // Sending the first message is what opens a new chat, so allow for that head start.
+  const [openedAt] = useState(() => Date.now() - 1500)
 
   const toEnd = () => {
     following.current = true
@@ -54,11 +56,11 @@ export function Thread({ conversation, providers, onEdit, onRetry }: Props) {
   return (
     <div className="relative min-h-0 flex-1">
       <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto">
-        <div ref={content} className="mx-auto flex max-w-3xl flex-col gap-4 px-4 pt-6 pb-8 sm:px-6">
+        <div ref={content} className="mx-auto flex max-w-3xl flex-col gap-7 px-4 pt-6 pb-8 sm:px-6">
           {messages.map((message, index) => {
             const last = index === messages.length - 1
             return message.role === 'user' ? (
-              <UserMessage key={message.id} message={message} canEdit={!busy} onEdit={onEdit} />
+              <UserMessage key={message.id} message={message} fresh={message.createdAt > openedAt} canEdit={!busy} onEdit={onEdit} />
             ) : (
               <AssistantMessage
                 key={message.id}
@@ -79,7 +81,7 @@ export function Thread({ conversation, providers, onEdit, onRetry }: Props) {
         </div>
       </div>
       {away && (
-        <Button onClick={toEnd} className="absolute bottom-3 left-1/2 -translate-x-1/2 animate-pop shadow-lg">
+        <Button onClick={toEnd} className="absolute inset-x-0 bottom-3 mx-auto w-fit animate-pop rounded-full shadow-lg">
           <ArrowDown className="size-4" />
           Newest
         </Button>

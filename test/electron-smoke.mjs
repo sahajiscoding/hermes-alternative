@@ -30,7 +30,8 @@ app.on('exit', (code) => {
 
 let done = false
 function fail(message) {
-  console.error(message)
+  // GitHub shows lines that start like this on the pull request.
+  console.error(process.env.GITHUB_ACTIONS ? `::error::${message.replaceAll('\n', '%0A')}` : message)
   done = true
   app.kill()
   process.exit(1)
@@ -74,6 +75,20 @@ try {
   const state = await evaluate('window.hermes.getState()')
   assert.equal(state.surface, 'desktop')
   assert.equal(state.update.currentVersion, JSON.parse(fs.readFileSync('package.json', 'utf8')).version)
+  if (process.platform === 'win32') {
+    // The window has no title bar of its own, so the page must leave room for Windows' buttons.
+    const bar = await evaluate(`(() => {
+      const header = document.querySelector('header')
+      return {
+        height: header.offsetHeight,
+        room: parseFloat(getComputedStyle(header).paddingRight),
+        buttons: innerWidth - navigator.windowControlsOverlay.getTitlebarAreaRect().right,
+      }
+    })()`)
+    assert.ok(bar.buttons > 0, 'Windows’ own buttons are missing')
+    assert.ok(bar.room >= bar.buttons, `The top bar runs under Windows’ buttons: ${JSON.stringify(bar)}`)
+    assert.equal(bar.height, 44)
+  }
   await evaluate("window.hermes.updateSettings({ theme: 'light' })")
   await until('a settings change to reach the window', () => evaluate("document.documentElement.dataset.theme === 'light'"))
 

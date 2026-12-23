@@ -1,17 +1,24 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Menu, Settings as SettingsIcon } from 'lucide-react'
-import type { ChatMode, ModelRef } from '../../shared/types'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { flushSync } from 'react-dom'
+import { Settings as SettingsIcon } from 'lucide-react'
+import type { ChatMode, ConversationSummary, ModelRef, ProviderId } from '../../shared/types'
 import type { Client } from '../client'
-import { MODES } from '../lib/models'
+import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
 import { SettingsDialog, type Section } from '../settings/settings-dialog'
-import { Button, IconButton, Problem } from '../ui'
+import { Button, Confirm, Problem } from '../ui'
+import type { ChatActions } from './chat-menu'
 import { Composer } from './composer'
 import { ModelPicker } from './model-picker'
+import { NewChat } from './new-chat'
 import { Sidebar } from './sidebar'
 import { Thread } from './thread'
+import { TopBar } from './top-bar'
 import { UpdateCard } from './update-card'
 import { useAppState } from './use-app-state'
+import { Welcome } from './welcome'
+
+const SIDEBAR = 'hermes-sidebar'
 
 interface Props {
   client: Client
@@ -23,8 +30,13 @@ interface Props {
 
 export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const [openId, setOpenId] = useState<string | null>(null)
+  /** The chat list slides over the chat in narrow windows and sits beside it in wide ones. */
   const [drawer, setDrawer] = useState(false)
+  const [sidebar, setSidebar] = useState(() => localStorage.getItem(SIDEBAR) !== 'closed')
   const [settings, setSettings] = useState<Section | null>(null)
+  /** The provider picked on the welcome screen. */
+  const [connecting, setConnecting] = useState<ProviderId | null>(null)
+  const [deleting, setDeleting] = useState<ConversationSummary | null>(null)
   const [pickedModel, setPickedModel] = useState<ModelRef | null>(null)
   const [pickedMode, setPickedMode] = useState<ChatMode | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
@@ -63,13 +75,28 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     setDrawer(false)
   }, [])
 
+  useEffect(() => localStorage.setItem(SIDEBAR, sidebar ? 'open' : 'closed'), [sidebar])
+
+  const actions = useMemo<ChatActions>(
+    () => ({
+      onRename: (id, title) => void run(client.renameConversation(id, title)),
+      onPin: (id, pinned) => void run(client.setPinned(id, pinned)),
+      onDelete: setDeleting,
+    }),
+    [client, run],
+  )
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return
       if (event.key === 'n') open(null)
       else if (event.key === 'k') {
-        setDrawer(true)
-        search.current?.focus()
+        // The field can't take focus until the list is on screen.
+        flushSync(() => {
+          setDrawer(true)
+          setSidebar(true)
+        })
+        search.current?.focus({ preventScroll: true })
       } else return
       event.preventDefault()
     }
@@ -132,10 +159,16 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       })(),
     )
 
+  const openSettings = (section: Section) => {
+    setConnecting(null)
+    setSettings(section)
+  }
+
   const draftKey = openId ?? 'new'
   const composer = (
     <Composer
       key={draftKey}
+      envelope={!openId}
       initialText={drafts.current[draftKey] ?? ''}
       busy={conversation?.busy ?? false}
       blocked={!online ? 'Your PC isn’t reachable' : !model ? 'Choose a model first' : undefined}
@@ -152,134 +185,131 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           value={model}
           onChange={setPickedModel}
           onRefresh={client.desktop ? (provider) => void run(client.desktop!.refreshModels(provider.id)) : undefined}
-          onManage={client.desktop ? () => setSettings('models') : undefined}
+          onManage={client.desktop ? () => openSettings('models') : undefined}
         />
       }
     />
   )
 
+  const showWelcome = connected.length === 0 && !openId
   return (
-    <div className="flex h-dvh overflow-hidden">
-      {drawer && <button type="button" aria-label="Close chat list" onClick={() => setDrawer(false)} className="fixed inset-0 z-20 bg-[#050811]/55 md:hidden" />}
-      <aside
-        className={cn(
-          'z-30 w-72 shrink-0 border-r border-line bg-ground transition-transform max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:w-[min(20rem,86vw)]',
-          !drawer && 'max-md:invisible max-md:-translate-x-full',
-        )}
-      >
-        <Sidebar
-          client={client}
-          conversations={app.conversations}
-          openId={openId}
-          search={search}
-          onOpen={open}
-          onNew={() => open(null)}
-          onClose={() => setDrawer(false)}
-          run={run}
-          footer={
-            client.desktop ? (
-              <>
-                <UpdateCard client={client} update={app.update} onDetails={() => setSettings('updates')} run={run} />
-                <Button kind="quiet" className="w-full justify-start px-3" onClick={() => setSettings('models')}>
-                  <SettingsIcon className="size-4" />
-                  Settings
-                </Button>
-              </>
-            ) : (
-              phoneFooter
-            )
-          }
-        />
-      </aside>
+    <div className="flex h-dvh flex-col overflow-hidden bg-ground">
+      <TopBar
+        chat={app.conversations.find(({ id }) => id === openId)}
+        mode={mode}
+        sidebar={sidebar}
+        actions={actions}
+        onSidebar={() => setSidebar((shown) => !shown)}
+        onDrawer={() => setDrawer(true)}
+        onNew={() => open(null)}
+      />
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-13 shrink-0 items-center gap-1 border-b border-line px-2 md:hidden">
-          <IconButton label="Chats" onClick={() => setDrawer(true)}>
-            <Menu />
-          </IconButton>
-          <h1 className="truncate font-medium">{conversation?.title ?? 'New chat'}</h1>
-        </header>
-        {!online && (
-          <p role="status" className="bg-red/10 px-4 py-2 text-center text-sm">
-            Lost the connection to your PC. Reconnecting…
-          </p>
+      <div className="flex min-h-0 flex-1">
+        {drawer && (
+          <button
+            type="button"
+            aria-label="Close chat list"
+            onClick={() => setDrawer(false)}
+            className="no-drag fixed inset-0 z-20 animate-fade bg-[#050811]/60 md:hidden"
+          />
         )}
-
-        {connected.length === 0 && !openId ? (
-          <Welcome onConnect={client.desktop && (() => setSettings('models'))} />
-        ) : openId ? (
-          conversation ? (
-            <Thread key={openId} conversation={conversation} providers={app.providers} onEdit={onEdit} onRetry={onRetry} />
-          ) : (
-            <div className="flex-1" />
-          )
-        ) : (
-          <NewChat mode={mode} onMode={setPickedMode} />
-        )}
-
-        <div className="mx-auto w-full max-w-3xl px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6">
-          {problem && (
-            <Problem className="mb-2" onDismiss={() => setProblem(null)}>
-              {problem}
-            </Problem>
+        <aside
+          className={cn(
+            'z-30 shrink-0 overflow-hidden bg-ground duration-200 ease-out',
+            'max-md:no-drag max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:w-[min(20rem,86vw)] max-md:shadow-2xl',
+            // Visible at once when it opens, so search can take focus, but only hidden once it has closed.
+            drawer ? 'max-md:transition-[translate]' : 'max-md:invisible max-md:-translate-x-full max-md:transition-[translate,visibility]',
+            sidebar ? 'md:w-72 md:transition-[width]' : 'md:invisible md:w-0 md:transition-[width,visibility]',
           )}
-          {(connected.length > 0 || openId) && composer}
-        </div>
-      </main>
+        >
+          <div className="h-full md:w-72">
+            <Sidebar
+              client={client}
+              conversations={app.conversations}
+              openId={openId}
+              search={search}
+              actions={actions}
+              onOpen={open}
+              onNew={() => open(null)}
+              onClose={() => setDrawer(false)}
+              run={run}
+              footer={
+                client.desktop ? (
+                  <>
+                    <UpdateCard client={client} update={app.update} onDetails={() => openSettings('updates')} run={run} />
+                    <Button kind="quiet" className="w-full justify-start px-2.5" onClick={() => openSettings('models')}>
+                      <SettingsIcon className="size-4" />
+                      Settings
+                    </Button>
+                  </>
+                ) : (
+                  phoneFooter
+                )
+              }
+            />
+          </div>
+        </aside>
 
+        <main className={cn('flex min-w-0 flex-1 flex-col border-t border-line bg-surface', sidebar && 'md:rounded-tl-2xl md:border-l')}>
+          {!online && (
+            <p role="status" className="bg-red/10 px-4 py-2 text-center text-sm">
+              Lost the connection to your PC. Reconnecting…
+            </p>
+          )}
+
+          {showWelcome ? (
+            <Welcome
+              providers={app.providers}
+              onConnect={
+                client.desktop &&
+                ((provider) => {
+                  setConnecting(provider)
+                  setSettings('models')
+                })
+              }
+            />
+          ) : openId ? (
+            conversation ? (
+              <Thread key={openId} conversation={conversation} providers={app.providers} onEdit={onEdit} onRetry={onRetry} />
+            ) : (
+              <div className="flex-1" />
+            )
+          ) : (
+            <NewChat model={model && modelName(model, app.providers)} mode={mode} composer={composer} onMode={setPickedMode} />
+          )}
+
+          <div className={cn('mx-auto w-full max-w-3xl px-3 sm:px-6', openId && 'pb-[max(1rem,env(safe-area-inset-bottom))]')}>
+            {problem && (
+              <Problem className={openId ? 'mb-2' : 'mb-4'} onDismiss={() => setProblem(null)}>
+                {problem}
+              </Problem>
+            )}
+            {openId && composer}
+          </div>
+        </main>
+      </div>
+
+      <Confirm
+        open={deleting !== null}
+        title="Delete this chat?"
+        description={`“${deleting?.title}” will be deleted for good.`}
+        action="Delete chat"
+        onConfirm={() => void run(client.deleteConversation(deleting!.id))}
+        onClose={() => setDeleting(null)}
+      />
       {client.desktop && app.update && app.phone && (
         <SettingsDialog
           desktop={client.desktop}
           app={{ ...app, update: app.update, phone: app.phone }}
           section={settings}
           onSection={setSettings}
+          connecting={connecting}
+          onConnected={() => {
+            // Coming from the welcome screen, the next thing to do is write.
+            if (connecting) setSettings(null)
+          }}
         />
       )}
-    </div>
-  )
-}
-
-function Welcome({ onConnect }: { onConnect: (() => void) | null }) {
-  return (
-    <div className="grid flex-1 place-items-center overflow-y-auto p-6">
-      <div className="max-w-md">
-        <div aria-hidden className="airmail mb-6 h-2 w-28 rounded-sm" />
-        <h2 className="text-2xl font-semibold text-balance">Connect a model to start chatting</h2>
-        {onConnect ? (
-          <>
-            <p className="mt-3 leading-relaxed text-muted">
-              Hermes sends your messages straight to the provider you choose, using your own API key. To keep everything on
-              this PC, connect Ollama instead.
-            </p>
-            <Button kind="primary" className="mt-6" onClick={onConnect}>
-              Choose a provider
-            </Button>
-          </>
-        ) : (
-          <p className="mt-3 leading-relaxed text-muted">Open Settings in Hermes on your PC and add a provider. This page updates by itself.</p>
-        )}
-      </div>
-    </div>
-  )
-}
-
-function NewChat({ mode, onMode }: { mode: ChatMode; onMode: (mode: ChatMode) => void }) {
-  return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-      <fieldset className="mx-auto mt-auto w-full max-w-3xl px-4 pt-8 pb-6 sm:px-6">
-        <legend className="contents">
-          <h2 className="text-2xl font-semibold text-balance">How should Hermes answer?</h2>
-        </legend>
-        <div className="mt-4 divide-y divide-line border-y border-line">
-          {MODES.map(({ id, name, summary }) => (
-            <label key={id} className="flex cursor-pointer items-baseline gap-3 px-1 py-3 hover:bg-hover/50">
-              <input type="radio" name="mode" value={id} checked={id === mode} onChange={() => onMode(id)} className="translate-y-0.5 accent-blue" />
-              <span className="w-24 shrink-0 font-medium">{name}</span>
-              <span className="text-muted">{summary}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
     </div>
   )
 }

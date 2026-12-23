@@ -107,7 +107,9 @@ function ModelList({ providers, value, onChange, onRefresh, onManage }: Props) {
         id={listId}
         role="listbox"
         aria-label="Models"
-        ref={(list) => list?.querySelector('[data-active]')?.scrollIntoView({ block: 'nearest' })}
+        ref={(list) => {
+          list?.querySelector('[data-active]')?.scrollIntoView({ block: 'nearest' })
+        }}
         className="max-h-[min(20rem,50dvh)] overflow-y-auto p-1.5"
       >
         {matches.map(({ provider, model, ref }, index) => (

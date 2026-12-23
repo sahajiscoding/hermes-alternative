@@ -1,29 +1,29 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
-import { DropdownMenu } from 'radix-ui'
-import { Ellipsis, Pencil, Pin, PinOff, Search, SquarePen, Trash2, X } from 'lucide-react'
+import { useEffect, useState, type ReactNode, type RefObject } from 'react'
+import { Ellipsis, Search, SquarePen, X } from 'lucide-react'
 import type { ConversationSummary } from '../../shared/types'
 import icon from '../assets/icon.svg'
 import type { Client } from '../client'
 import { cn } from '../lib/utils'
-import { Button, Confirm, IconButton, MenuItem, Stripe, popupClass } from '../ui'
+import { IconButton, Shortcut, Stripe } from '../ui'
+import { ChatMenu, RenameField, type ChatActions } from './chat-menu'
 
 interface Props {
   client: Client
   conversations: ConversationSummary[]
   openId: string | null
   search: RefObject<HTMLInputElement | null>
+  actions: ChatActions
   onOpen: (id: string) => void
   onNew: () => void
   onClose: () => void
   run: (action: Promise<unknown>) => Promise<boolean>
-  footer: React.ReactNode
+  footer: ReactNode
 }
 
-export function Sidebar({ client, conversations, openId, search, onOpen, onNew, onClose, run, footer }: Props) {
+export function Sidebar({ client, conversations, openId, search, actions, onOpen, onNew, onClose, run, footer }: Props) {
   const [query, setQuery] = useState('')
   const [found, setFound] = useState<Set<string> | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
-  const [deleting, setDeleting] = useState<ConversationSummary | null>(null)
 
   useEffect(() => {
     if (!query.trim()) return setFound(null)
@@ -45,19 +45,28 @@ export function Sidebar({ client, conversations, openId, search, onOpen, onNew, 
 
   return (
     <nav aria-label="Conversations" className="flex h-full flex-col">
-      <div className="flex items-center gap-2.5 px-4 pt-4 pb-3">
+      <div className="flex items-center gap-2.5 px-4 pt-3 pb-2 md:hidden">
         <img src={icon} alt="" className="size-7" />
         <span className="text-lg font-semibold">Hermes</span>
-        <IconButton label="Close" onClick={onClose} className="ml-auto md:hidden">
+        <IconButton label="Close" onClick={onClose} className="ml-auto">
           <X />
         </IconButton>
       </div>
-      <div className="space-y-2 px-3 pb-2">
-        <Button onClick={onNew} className="w-full justify-start px-3">
-          <SquarePen className="size-4" />
+      <div className="space-y-0.5 px-2 pt-1 pb-2">
+        <button
+          type="button"
+          onClick={onNew}
+          aria-current={openId ? undefined : 'true'}
+          className={cn(
+            'group flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm font-medium transition-colors hover:bg-hover pointer-coarse:h-11 pointer-coarse:text-base',
+            !openId && 'bg-hover',
+          )}
+        >
+          <SquarePen className="size-4 text-blue" />
           New chat
-        </Button>
-        <label className="flex h-9 items-center gap-2 rounded-lg px-3 text-muted focus-within:bg-surface focus-within:outline-2 focus-within:outline-blue">
+          {client.desktop && <Shortcut>Ctrl N</Shortcut>}
+        </button>
+        <label className="group flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-muted transition-colors focus-within:bg-surface focus-within:outline-2 focus-within:outline-blue hover:bg-hover focus-within:hover:bg-surface pointer-coarse:h-11">
           <Search className="size-4 shrink-0" />
           <input
             ref={search}
@@ -69,32 +78,32 @@ export function Sidebar({ client, conversations, openId, search, onOpen, onNew, 
             onKeyDown={(event) => event.key === 'Escape' && setQuery('')}
             className="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-muted pointer-coarse:text-base"
           />
+          {client.desktop && !query && <Shortcut>Ctrl K</Shortcut>}
         </label>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
-        {groups(visible).map(([label, entries]) => (
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        {groups(visible).map(([label, chats]) => (
           <section key={label} aria-label={label}>
-            <h2 className="px-3 pt-3 pb-1 text-xs text-muted">{label}</h2>
-            <ul>
-              {entries.map((entry) => (
-                <li key={entry.id}>
-                  {renaming === entry.id ? (
+            <h2 className="px-2.5 pt-3 pb-1 text-xs text-muted">{label}</h2>
+            <ul className="space-y-px">
+              {chats.map((chat) => (
+                <li key={chat.id}>
+                  {renaming === chat.id ? (
                     <RenameField
-                      title={entry.title}
+                      title={chat.title}
                       onDone={(title) => {
                         setRenaming(null)
-                        if (title && title !== entry.title) void run(client.renameConversation(entry.id, title))
+                        if (title) actions.onRename(chat.id, title)
                       }}
                     />
                   ) : (
                     <Row
-                      entry={entry}
-                      open={entry.id === openId}
-                      onOpen={() => onOpen(entry.id)}
-                      onRename={() => setRenaming(entry.id)}
-                      onPin={() => void run(client.setPinned(entry.id, !entry.pinned))}
-                      onDelete={() => setDeleting(entry)}
+                      chat={chat}
+                      open={chat.id === openId}
+                      actions={actions}
+                      onOpen={() => onOpen(chat.id)}
+                      onStartRename={() => setRenaming(chat.id)}
                     />
                   )}
                 </li>
@@ -103,101 +112,44 @@ export function Sidebar({ client, conversations, openId, search, onOpen, onNew, 
           </section>
         ))}
         {visible.length === 0 && (
-          <p className="px-3 py-3 text-sm text-muted">{found ? 'No chat contains that.' : 'Your chats will be listed here.'}</p>
+          <p className="px-2.5 py-3 text-sm text-muted">{found ? 'No chat contains that.' : 'Your chats will be listed here.'}</p>
         )}
       </div>
 
-      <div className="space-y-1 border-t border-line p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">{footer}</div>
-
-      <Confirm
-        open={deleting !== null}
-        title="Delete this chat?"
-        description={`“${deleting?.title}” will be deleted for good.`}
-        action="Delete chat"
-        onConfirm={() => void run(client.deleteConversation(deleting!.id))}
-        onClose={() => setDeleting(null)}
-      />
+      <div className="p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">{footer}</div>
     </nav>
   )
 }
 
-function Row({
-  entry,
-  open,
-  onOpen,
-  onRename,
-  onPin,
-  onDelete,
-}: {
-  entry: ConversationSummary
+function Row({ chat, open, actions, onOpen, onStartRename }: {
+  chat: ConversationSummary
   open: boolean
+  actions: ChatActions
   onOpen: () => void
-  onRename: () => void
-  onPin: () => void
-  onDelete: () => void
+  onStartRename: () => void
 }) {
   return (
-    <div className={cn('group flex items-center rounded-lg pr-1 hover:bg-hover has-data-[state=open]:bg-hover', open && 'bg-hover')}>
+    <div className={cn('group relative flex items-center rounded-lg transition-colors hover:bg-hover has-data-[state=open]:bg-hover', open && 'bg-hover')}>
       <button
         type="button"
         onClick={onOpen}
         aria-current={open ? 'true' : undefined}
-        title={entry.title}
-        className={cn('min-w-0 flex-1 rounded-lg px-3 py-1.5 text-left text-sm pointer-coarse:py-2.5', open && 'font-medium')}
+        title={chat.title}
+        className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-left text-sm pointer-coarse:py-2.5 pointer-coarse:text-base"
       >
-        <span className="block truncate">{entry.title}</span>
+        <span className={cn('block truncate', open ? 'text-ink' : 'text-ink/80')}>{chat.title}</span>
       </button>
-      {entry.busy && <Stripe className="mx-1 w-5 shrink-0 rounded-full" />}
-      <DropdownMenu.Root>
-        <DropdownMenu.Trigger asChild>
-          <IconButton
-            label={`Options for ${entry.title}`}
-            className="size-7 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 pointer-coarse:opacity-100"
-          >
-            <Ellipsis />
-          </IconButton>
-        </DropdownMenu.Trigger>
-        <DropdownMenu.Portal>
-          {/* Renaming moves focus into the text field, so the menu mustn't pull it back. */}
-          <DropdownMenu.Content align="start" sideOffset={4} onCloseAutoFocus={(event) => event.preventDefault()} className={cn(popupClass, 'min-w-40 p-1.5')}>
-            <MenuItem onSelect={onRename}>
-              <Pencil /> Rename
-            </MenuItem>
-            <MenuItem onSelect={onPin}>
-              {entry.pinned ? <PinOff /> : <Pin />} {entry.pinned ? 'Unpin' : 'Pin'}
-            </MenuItem>
-            <MenuItem onSelect={onDelete} className="text-red [&_svg]:text-red">
-              <Trash2 /> Delete
-            </MenuItem>
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-      </DropdownMenu.Root>
+      {chat.busy && <Stripe className="mx-1 w-5 shrink-0 rounded-full" />}
+      <ChatMenu chat={chat} actions={actions} onStartRename={onStartRename}>
+        {/* Takes no room until it's needed, so titles can use the full width. */}
+        <IconButton
+          label={`Options for ${chat.title}`}
+          className="mr-1 size-7 w-0 overflow-hidden opacity-0 group-hover:w-7 group-hover:opacity-100 focus-visible:w-7 focus-visible:opacity-100 data-[state=open]:w-7 data-[state=open]:opacity-100 pointer-coarse:w-10 pointer-coarse:opacity-100"
+        >
+          <Ellipsis />
+        </IconButton>
+      </ChatMenu>
     </div>
-  )
-}
-
-function RenameField({ title, onDone }: { title: string; onDone: (title: string | null) => void }) {
-  // Escape removes the field, which also fires blur. Only the first of them counts.
-  const done = useRef(false)
-  const finish = (value: string | null) => {
-    if (done.current) return
-    done.current = true
-    onDone(value)
-  }
-  return (
-    <input
-      autoFocus
-      aria-label="Chat name"
-      defaultValue={title}
-      maxLength={120}
-      onFocus={(event) => event.target.select()}
-      onBlur={(event) => finish(event.target.value.trim())}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') finish(event.currentTarget.value.trim())
-        if (event.key === 'Escape') finish(null)
-      }}
-      className="w-full rounded-lg bg-surface px-3 py-1.5 text-sm outline-2 -outline-offset-2 outline-blue pointer-coarse:text-base"
-    />
   )
 }
 
@@ -213,9 +165,9 @@ function groups(conversations: ConversationSummary[]): [string, ConversationSumm
     return 'Older'
   }
   const result = new Map<string, ConversationSummary[]>()
-  for (const entry of conversations) {
-    const label = labelFor(entry)
-    result.set(label, [...(result.get(label) ?? []), entry])
+  for (const chat of conversations) {
+    const label = labelFor(chat)
+    result.set(label, [...(result.get(label) ?? []), chat])
   }
   return [...result]
 }

@@ -2,7 +2,7 @@
 
 An AI chat app for Windows that uses your own API keys, or models running on your PC.
 
-![A chat in Hermes](src/renderer/assets/app-dark.png)
+![A chat in Hermes](docs/app.png)
 
 ## Install
 

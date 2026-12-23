@@ -43,6 +43,13 @@ export function IconButton({ label, className, ...props }: ComponentProps<'butto
 export const fieldClass =
   'w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm placeholder:text-muted pointer-coarse:text-base'
 
+/** A keyboard shortcut, shown while its control is pointed at. */
+export const Shortcut = ({ children }: { children: string }) => (
+  <kbd aria-hidden className="ml-auto shrink-0 font-sans text-xs text-muted opacity-0 transition-opacity group-hover:opacity-100 pointer-coarse:hidden">
+    {children}
+  </kbd>
+)
+
 /** The moving airmail edge. Shown while something is on its way. */
 export const Stripe = ({ className }: { className?: string }) => (
   <div aria-hidden className={cn('airmail h-1 animate-stripe', className)} />
@@ -79,11 +86,11 @@ export function Modal({
   return (
     <Dialog.Root open={open} onOpenChange={(next) => !next && onClose()}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-[#050811]/55" />
+        <Dialog.Overlay className="no-drag fixed inset-0 z-40 animate-fade bg-[#050811]/60" />
         <Dialog.Content
           {...(!description && { 'aria-describedby': undefined })}
           className={cn(
-            'fixed top-1/2 left-1/2 z-50 max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] -translate-1/2 overflow-y-auto rounded-xl border border-line bg-surface p-5 shadow-2xl outline-none',
+            'no-drag fixed inset-0 z-50 m-auto h-fit max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] animate-rise overflow-y-auto rounded-2xl border border-line bg-surface p-5 shadow-2xl outline-none',
             className,
           )}
         >
@@ -137,7 +144,7 @@ export function Confirm({
 }
 
 export const popupClass =
-  'z-50 animate-pop rounded-lg border border-line bg-raised shadow-xl shadow-black/15 outline-none'
+  'no-drag z-50 animate-pop rounded-xl border border-line bg-raised shadow-xl shadow-black/15 outline-none'
 
 export function MenuItem({ className, ...props }: ComponentProps<typeof DropdownMenu.Item>) {
   return (

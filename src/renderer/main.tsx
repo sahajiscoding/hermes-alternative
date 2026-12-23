@@ -9,13 +9,15 @@ const LandingPage = lazy(() => import('./landing-page'))
 
 // One bundle, three places: the desktop window, a paired phone at /mobile, and the website.
 const client = window.hermes && desktopClient(window.hermes)
+const onPhone = !client && window.location.pathname.startsWith('/mobile')
+if (client || onPhone) document.documentElement.dataset.surface = 'app'
 
 // 1.0.x also kept API keys here, as plain text.
 localStorage.removeItem('hermes_byok_vault')
 
 function Root() {
   if (client) return <ChatApp client={client} />
-  if (window.location.pathname.startsWith('/mobile')) return <PhoneApp />
+  if (onPhone) return <PhoneApp />
   return <LandingPage />
 }
 

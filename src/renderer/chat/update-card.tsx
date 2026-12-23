@@ -21,7 +21,8 @@ export function UpdateCard({ client, update, onDetails, run }: {
   if (phase === 'available' && skipped === version) return null
 
   return (
-    <div className="mb-2 rounded-lg border border-line bg-surface p-3">
+    <div className="mb-1.5 overflow-hidden rounded-xl border border-line bg-surface p-3 pt-0">
+      <div aria-hidden className="airmail -mx-3 mb-2.5 h-1" />
       <div className="flex items-start justify-between gap-2">
         <p className="text-sm font-medium">{phase === 'ready' ? `Version ${version} is ready` : `Version ${version} is out`}</p>
         {phase === 'available' && (

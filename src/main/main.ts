@@ -18,6 +18,12 @@ const rendererDir = path.join(app.getAppPath(), 'dist')
 // Without it, nothing loads behind an office proxy or an antivirus that scans HTTPS.
 const systemFetch: Fetch = (url, init) => net.fetch(url as string, init)
 
+/** The strip behind the minimise, maximise and close buttons. Matches the interface's top bar. */
+const titleBar = () =>
+  nativeTheme.shouldUseDarkColors
+    ? { color: '#0a0f1b', symbolColor: '#9daac6', height: 43 }
+    : { color: '#e7ecf5', symbolColor: '#52607b', height: 43 }
+
 let mainWindow: BrowserWindow | null = null
 
 function start(): void {
@@ -61,6 +67,8 @@ function start(): void {
   })
 
   nativeTheme.themeSource = store.settings.theme
+  // Covers both a new theme in Settings and Windows itself switching.
+  if (process.platform !== 'darwin') nativeTheme.on('updated', () => mainWindow?.setTitleBarOverlay(titleBar()))
   void createWindow()
   void chat.refreshAllModels()
   if (store.settings.phoneAccess) void phone.start()
@@ -87,9 +95,10 @@ async function createWindow(): Promise<void> {
     height: 840,
     minWidth: 720,
     minHeight: 560,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#090d16' : '#ffffff',
+    backgroundColor: titleBar().color,
     title: 'Hermes',
-    autoHideMenuBar: true,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: titleBar(),
     webPreferences: {
       preload: path.join(import.meta.dirname, '../preload/preload.cjs'),
       sandbox: true,
