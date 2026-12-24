@@ -56,6 +56,10 @@ jobs:
           grep -q "^version: $version" latest.yml
           grep -q "Hermes-Alternative-Setup-$version.exe" latest.yml
 
+      - name: Install the app and start the installed copy
+        shell: pwsh
+        run: ./test/installer.ps1
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}

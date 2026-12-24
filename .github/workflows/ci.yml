@@ -23,3 +23,8 @@ jobs:
       - run: npm test
       - name: Start the real app
         run: npm run test:electron
+      - name: Package the installer
+        run: npx electron-builder --win nsis --publish=never
+      - name: Install the app and start the installed copy
+        shell: pwsh
+        run: ./test/installer.ps1
