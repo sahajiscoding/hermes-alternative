@@ -1,5 +1,5 @@
 // Starts the real app and checks that its window shows the chat, connected to the main process.
-// Run `npm run build` first.
+// Run `npm run build` first. Give it the path of an installed Hermes Alternative.exe to check that instead.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -9,7 +9,8 @@ import path from 'node:path'
 
 const PORT = 9333
 const DEADLINE = Date.now() + 60_000
-const { default: electron } = await import('electron')
+const installed = process.argv[2]
+const command = installed ? [installed] : [(await import('electron')).default, '.']
 
 // Stands in for a model. The second reply never ends, so that it can be stopped.
 let replies = 0
@@ -23,7 +24,7 @@ await new Promise((resolve) => model.listen(0, '127.0.0.1', resolve))
 const baseUrl = `http://127.0.0.1:${model.address().port}/v1`
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-smoke-'))
-const app = spawn(electron, ['.', `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`], { stdio: 'inherit' })
+const app = spawn(command[0], [...command.slice(1), `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`], { stdio: 'inherit' })
 app.on('exit', (code) => {
   if (!done) fail(`The app quit early (exit code ${code}).`)
 })
@@ -109,7 +110,7 @@ try {
   assert.equal(second.cutOff, 'stopped')
   assert.ok(!fs.readFileSync(path.join(profile, 'data', 'credentials.json'), 'utf8').includes('secret'))
 
-  console.log('The app opened, answered a message, stopped a reply and stored its key encrypted.')
+  console.log(`${installed ? 'The installed app' : 'The app'} opened, answered a message, stopped a reply and stored its key encrypted.`)
 } catch (error) {
   fail(error.message)
 }
