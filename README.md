@@ -19,7 +19,7 @@ Coming from 1.0.x? Those versions can't update themselves, so download this one 
 
 - Streams replies, with formatted text, highlighted code and copy buttons. You can stop a reply, try again (with another model if you like) or edit an earlier message.
 - Keeps your chats: search, rename, pin and delete.
-- Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, and any server with an OpenAI-style API. The model list always comes from the provider.
+- Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Mistral, xAI, Cerebras, Moonshot (Kimi), Ollama, and any server with an OpenAI-style API. The model list always comes from the provider.
 - Has four modes, which change the instructions sent to the model: Standard, Anti-slop, Six angles and Crash-out. You can also write instructions of your own for every chat.
 - Checks for updates when it starts and every four hours. You decide when to download and restart. Turn it off, or check by hand, under **Settings → Updates**.
 - Opens on your phone over Wi-Fi.

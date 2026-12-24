@@ -4,6 +4,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { ChatStore } from '../dist-electron/main/chat/store.js'
 import { titleFrom, toWire } from '../dist-electron/main/chat/service.js'
+import { PROVIDERS } from '../dist-electron/main/chat/providers.js'
 import { GOOD_KEY, OPENAI, chatSetup } from './helpers.mjs'
 
 const connect = (chat, id = 'openai') => chat.saveCredentials(id, { key: GOOD_KEY })
@@ -159,10 +160,35 @@ test('a conversation deleted mid-reply stays deleted', async (t) => {
 
 test('a bad key is refused and not saved', async (t) => {
   const { chat, dataDir } = await chatSetup(t)
-  for (const id of ['openai', 'anthropic', 'openrouter']) {
+  for (const id of ['openai', 'anthropic', 'openrouter', 'mistral', 'xai', 'cerebras', 'moonshot']) {
     await assert.rejects(chat.saveCredentials(id, { key: 'nope' }), /rejected the API key/)
   }
   assert.equal(fs.existsSync(path.join(dataDir, 'credentials.json')), false)
+})
+
+test('the newer providers are wired up like the others', async (t) => {
+  const { chat, provider } = await chatSetup(t)
+  provider.models = [
+    { id: 'mistral-embed', created: 5 },
+    { id: 'mistral-large-latest', created: 4 },
+  ]
+  const state = await chat.saveCredentials('mistral', { key: GOOD_KEY })
+  assert.equal(state.connected, true)
+  assert.deepEqual(state.models.map((m) => m.id), ['mistral-large-latest'])
+  assert.equal(provider.requests.at(-1).url, '/api.mistral.ai/v1/models')
+})
+
+test('every provider is listed once and knows where its keys come from', () => {
+  const ids = PROVIDERS.map(({ id }) => id)
+  assert.equal(new Set(ids).size, ids.length)
+  for (const provider of PROVIDERS) {
+    assert.ok(provider.name, `${provider.id} has no name`)
+    // The local server and “other” get their address from whoever uses them.
+    if (provider.needs === 'key') {
+      assert.match(provider.defaultBaseUrl, /^https:\/\//)
+      assert.match(provider.keyUrl ?? '', /^https:\/\//)
+    }
+  }
 })
 
 test('keys are encrypted on disk and never leave the main process', async (t) => {

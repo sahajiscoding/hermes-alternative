@@ -7,6 +7,10 @@ export type ProviderId =
   | 'groq'
   | 'openrouter'
   | 'deepseek'
+  | 'mistral'
+  | 'xai'
+  | 'cerebras'
+  | 'moonshot'
   | 'ollama'
   | 'custom'
 

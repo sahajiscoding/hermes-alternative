@@ -37,7 +37,7 @@ async function latestRelease(): Promise<Release> {
 }
 
 const FACTS = [
-  ['Your keys, your models', 'Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter and DeepSeek, plus any server with an OpenAI-style API.'],
+  ['Your keys, your models', 'Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Mistral, xAI, Cerebras and Kimi, plus any server with an OpenAI-style API.'],
   ['Or nothing leaves your PC', 'Connect Ollama and the model runs on your own machine, offline if you like.'],
   ['Chats stay with you', 'Conversations are saved on your PC and keys are encrypted by Windows. There is no account and no telemetry.'],
   ['Four ways to answer', 'Standard replies, design rules against generic pages, a six-angle review, or a mode that tries to break your work.'],
