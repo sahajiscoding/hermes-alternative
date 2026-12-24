@@ -19,13 +19,27 @@ interface Props {
   blocked?: string
   mode: ChatMode
   modelPicker: ReactNode
+  /** The folder this chat may work in, when there is one to show. */
+  workspacePicker?: ReactNode
   onMode: (mode: ChatMode) => void
   onDraft: (text: string) => void
   onSend: (text: string) => Promise<boolean>
   onStop: () => void
 }
 
-export function Composer({ envelope, initialText, busy, blocked, mode, modelPicker, onMode, onDraft, onSend, onStop }: Props) {
+export function Composer({
+  envelope,
+  initialText,
+  busy,
+  blocked,
+  mode,
+  modelPicker,
+  workspacePicker,
+  onMode,
+  onDraft,
+  onSend,
+  onStop,
+}: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -89,6 +103,7 @@ export function Composer({ envelope, initialText, busy, blocked, mode, modelPick
         {modelPicker}
         {/* A new chat has the stamps right below for this. */}
         {!envelope && <ModePicker mode={mode} onMode={onMode} />}
+        {workspacePicker}
         <div className="ml-auto flex shrink-0 items-center gap-3">
           {busy ? (
             <button

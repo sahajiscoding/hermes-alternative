@@ -4,6 +4,7 @@ import {
   type AppEvent,
   type AppState,
   type ChatApi,
+  type Conversation,
   type DesktopApi,
   type ProviderState,
   type Settings,
@@ -19,10 +20,13 @@ interface Parts {
   updater: Updater
   phone: () => PhoneServer
   onSettings: (settings: Settings, patch: Partial<Settings>) => Promise<void>
+  /** Opens Windows’ folder picker. Lives here so the chat code never imports Electron. */
+  pickFolder?: () => Promise<string | null>
 }
 
 /** Builds the calls the desktop window and paired phones are allowed to make. */
-export function createApi({ store, chat, updater, phone, onSettings }: Parts) {
+export function createApi({ store, chat, updater, phone, onSettings, pickFolder }: Parts) {
+  const chooseFolder = pickFolder ?? (async () => null)
   const state = (): AppState => ({
     surface: 'desktop',
     conversations: store.summaries(),
@@ -36,9 +40,10 @@ export function createApi({ store, chat, updater, phone, onSettings }: Parts) {
     getState: async () => state(),
     getConversation: (id) => chat.getConversation(id),
     searchConversations: async (query) => store.search(query),
-    send: (input) => chat.send(input),
-    editMessage: (...args) => chat.editMessage(...args),
-    regenerate: (...args) => chat.regenerate(...args),
+    // Everything the desktop window does may use the files in a chat's folder.
+    send: (input) => chat.send(input, 'desktop'),
+    editMessage: (...args) => chat.editMessage(...args, 'desktop'),
+    regenerate: (...args) => chat.regenerate(...args, 'desktop'),
     stop: (id) => chat.stop(id),
     renameConversation: (...args) => chat.renameConversation(...args),
     setPinned: (...args) => chat.setPinned(...args),
@@ -56,6 +61,24 @@ export function createApi({ store, chat, updater, phone, onSettings }: Parts) {
     installUpdate: async () => updater.install(),
     newPin: async () => phone().rotatePin(),
     removeDevice: async (id) => phone().removeDevice(id),
+    pickFolder: () => chooseFolder(),
+    setWorkspace: (...args) => chat.setWorkspace(...args),
+    approveStep: (...args) => chat.approveStep(...args),
+    undoStep: (...args) => chat.undoStep(...args),
+  }
+
+  // Phones talk plain HTTP on the local network, so they only get what the chat needs.
+  // In particular they never see or change anything on disk.
+  const phoneApi: ChatApi = {
+    ...chatApi,
+    getState: async () => forPhone(state()),
+    getConversation: async (id) => {
+      const conversation = await chat.getConversation(id)
+      return conversation && forPhoneConversation(conversation)
+    },
+    send: (input) => chat.send(input, 'phone'),
+    editMessage: (...args) => chat.editMessage(...args, 'phone'),
+    regenerate: (...args) => chat.regenerate(...args, 'phone'),
   }
 
   const run = (api: object, allowed: readonly string[], method: string, args: unknown[]): Promise<unknown> => {
@@ -66,12 +89,9 @@ export function createApi({ store, chat, updater, phone, onSettings }: Parts) {
   return {
     fromDesktop: (method: string, args: unknown[]) =>
       run({ ...chatApi, ...desktopApi }, [...CHAT_METHODS, ...DESKTOP_METHODS], method, args),
-    fromPhone: (method: string, args: unknown[]) =>
-      run({ ...chatApi, getState: async () => forPhone(state()) }, CHAT_METHODS, method, args),
+    fromPhone: (method: string, args: unknown[]) => run(phoneApi, CHAT_METHODS, method, args),
   }
 }
-
-// Phones talk plain HTTP on the local network, so they only get what the chat needs.
 
 function forPhone(state: AppState): AppState {
   return {
@@ -90,12 +110,16 @@ const providerForPhone = ({ id, name, needs, connected, models }: ProviderState)
   models,
 })
 
-const settingsForPhone = (settings: Settings): Settings => ({ ...settings, instructions: '' })
+const settingsForPhone = (settings: Settings): Settings => ({ ...settings, instructions: '', workspace: null })
+
+/** A phone sees what was said, never where on this PC it was said about. */
+const forPhoneConversation = (conversation: Conversation): Conversation => ({ ...conversation, workspace: null })
 
 /** Returns the version of an event a phone may see, or null to leave it out. */
 export function eventForPhone(event: AppEvent): AppEvent | null {
   if (event.type === 'update' || event.type === 'phone') return null
   if (event.type === 'providers') return { ...event, providers: event.providers.map(providerForPhone) }
   if (event.type === 'settings') return { ...event, settings: settingsForPhone(event.settings) }
+  if (event.type === 'conversation') return { ...event, conversation: forPhoneConversation(event.conversation) }
   return event
 }

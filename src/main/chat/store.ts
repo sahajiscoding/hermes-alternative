@@ -10,6 +10,8 @@ const DEFAULT_SETTINGS: Settings = {
   mode: 'standard',
   autoCheckUpdates: true,
   phoneAccess: false,
+  showThinking: true,
+  workspace: null,
 }
 
 /** Conversations (one file each) and settings, kept on this PC. */

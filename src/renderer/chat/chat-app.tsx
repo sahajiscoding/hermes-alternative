@@ -17,6 +17,7 @@ import { TopBar } from './top-bar'
 import { UpdateCard } from './update-card'
 import { useAppState } from './use-app-state'
 import { Welcome } from './welcome'
+import { WorkspacePicker } from './workspace'
 
 const SIDEBAR = 'hermes-sidebar'
 
@@ -142,6 +143,33 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     [client, openId, requireModel, mode, run],
   )
 
+  // --- The folder this chat works in --------------------------------------
+  // Phones can't reach the files on the PC, so none of this is shown or sent to them.
+  const desktop = client.desktop
+  const folder = openId ? (conversation?.workspace ?? null) : app?.settings.workspace ?? null
+  const onPickFolder = useCallback(
+    () =>
+      run(
+        (async () => {
+          const chosen = await desktop?.pickFolder()
+          if (chosen) await desktop?.setWorkspace(openId, chosen)
+        })(),
+      ),
+    [desktop, openId, run],
+  )
+  const onClearFolder = useCallback(
+    () => run((async () => desktop?.setWorkspace(openId, null))()),
+    [desktop, openId, run],
+  )
+  const onApprove = useCallback(
+    (stepId: string, approve: boolean) => void run(desktop!.approveStep(openId!, stepId, approve)),
+    [desktop, openId, run],
+  )
+  const onUndo = useCallback(
+    (stepId: string) => void run(desktop!.undoStep(openId!, stepId)),
+    [desktop, openId, run],
+  )
+
   if (!app) {
     return problem ? (
       <div className="grid h-dvh place-items-center p-6">
@@ -153,7 +181,14 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const send = (text: string) =>
     run(
       (async () => {
-        const id = await client.send({ conversationId: openId ?? undefined, text, model: requireModel(), mode })
+        const id = await client.send({
+          conversationId: openId ?? undefined,
+          text,
+          model: requireModel(),
+          mode,
+          // A brand new chat starts with the folder shown in the box beside it.
+          workspace: openId ? undefined : app.settings.workspace,
+        })
         // The reader may have moved on to another chat in the meantime.
         setOpenId((current) => (current === openId ? id : current))
       })(),
@@ -179,13 +214,22 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       }}
       onSend={send}
       onStop={() => void run(client.stop(openId!))}
+      workspacePicker={
+        <WorkspacePicker
+          folder={folder}
+          available={!!desktop}
+          busy={conversation?.busy ?? false}
+          onPick={onPickFolder}
+          onClear={onClearFolder}
+        />
+      }
       modelPicker={
         <ModelPicker
           providers={app.providers}
           value={model}
           onChange={setPickedModel}
-          onRefresh={client.desktop ? (provider) => void run(client.desktop!.refreshModels(provider.id)) : undefined}
-          onManage={client.desktop ? () => openSettings('models') : undefined}
+          onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
+          onManage={desktop ? () => openSettings('models') : undefined}
         />
       }
     />
@@ -270,7 +314,17 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             />
           ) : openId ? (
             conversation ? (
-              <Thread key={openId} conversation={conversation} providers={app.providers} onEdit={onEdit} onRetry={onRetry} />
+              <Thread
+                key={openId}
+                conversation={conversation}
+                providers={app.providers}
+                showThinking={app.settings.showThinking}
+                canApprove={!!desktop}
+                onEdit={onEdit}
+                onRetry={onRetry}
+                onApprove={onApprove}
+                onUndo={onUndo}
+              />
             ) : (
               <div className="flex-1" />
             )

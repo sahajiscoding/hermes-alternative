@@ -30,9 +30,16 @@ Give the synthesised answer first. Then add a short table with one row per persp
 Say plainly when something holds up. Don't invent findings to fill a list.`,
 }
 
-export function systemPrompt(mode: ChatMode, instructions: string): string {
+export function systemPrompt(mode: ChatMode, instructions: string, folder?: string): string {
   return [
     'You are Hermes, an assistant in a desktop chat app. Format replies in Markdown and put code in fenced blocks with a language tag.',
+    folder && [
+      `This chat has a folder on the user's PC: “${folder}”. You can work in it with the tools provided.`,
+      'Paths are relative to that folder and there is no way out of it.',
+      'Read a file before you change it, keep changes small and exact, and look around with list_files and search_files before guessing at the shape of a project.',
+      'The user sees every change and decides whether it happens, so say in a line what you are about to do.',
+      'Some models cannot call tools. If yours cannot, say so plainly and answer in text.',
+    ].join(' '),
     DIRECTIVES[mode],
     instructions.trim() && `The user's standing instructions:\n${instructions.trim()}`,
   ]

@@ -5,6 +5,7 @@ import { useCopy } from '../lib/copy'
 import { cn } from '../lib/utils'
 import { Button, IconButton, Problem } from '../ui'
 import { Markdown } from './markdown'
+import { Thinking, ToolSteps } from './tool-steps'
 import { Wing } from './wing'
 
 function CopyButton({ text }: { text: string }) {
@@ -86,24 +87,38 @@ export const AssistantMessage = memo(function AssistantMessage({
   model,
   streaming,
   last,
+  showThinking,
+  canApprove,
   onRetry,
+  onApprove,
+  onUndo,
 }: {
   message: ChatMessage
   model: string
   streaming: boolean
   last: boolean
+  showThinking: boolean
+  /** False on phones, which can’t reach the files on the PC. */
+  canApprove: boolean
   onRetry?: () => void
+  onApprove?: (stepId: string, approve: boolean) => void
+  onUndo?: (stepId: string) => void
 }) {
   // Lets typing and scrolling win over re-rendering a long reply on every chunk.
   const text = useDeferredValue(message.content)
+  const thinking = useDeferredValue(message.thinking ?? '')
+  const steps = message.steps ?? []
+  const thinkingNow = streaming && !!thinking && !text
   return (
     <div className="group">
       <div className="mb-2 flex items-center gap-2.5 text-sm" title={new Date(message.createdAt).toLocaleString()}>
         <Wing beating={streaming} />
         <span className="truncate font-medium">{model}</span>
-        {streaming && !message.content && <span className="shrink-0 text-muted">is thinking</span>}
+        {streaming && !message.content && <span className="shrink-0 text-muted">{thinkingNow ? 'is thinking' : 'is replying'}</span>}
         {message.cutOff === 'stopped' && <span className="shrink-0 text-muted">stopped early</span>}
       </div>
+      {showThinking && thinking && <Thinking text={thinking} streaming={thinkingNow} />}
+      {steps.length > 0 && <ToolSteps steps={steps} canApprove={canApprove} onApprove={onApprove} onUndo={onUndo} />}
       {text && <Markdown text={text} />}
       {message.error && <Problem className={cn(text && 'mt-3')}>{message.error}</Problem>}
       {message.cutOff === 'length' && (

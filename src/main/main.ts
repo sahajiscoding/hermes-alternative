@@ -47,7 +47,7 @@ function start(): void {
     call: (method, args) => api.fromPhone(method, args),
     onChange: (state) => emit({ type: 'phone', phone: state }),
   })
-  const api = createApi({ store, chat, updater, phone: () => phone, onSettings })
+  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder })
 
   async function onSettings(settings: Settings, patch: Partial<Settings>): Promise<void> {
     if (patch.theme) nativeTheme.themeSource = settings.theme
@@ -89,8 +89,17 @@ function start(): void {
   app.on('before-quit', () => chat.shutdown())
 }
 
-async function createWindow(): Promise<void> {
-  const window = new BrowserWindow({
+/** Asks Windows for a folder the model is allowed to work in. */
+async function pickFolder(): Promise<string | null> {
+  const result = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+    title: 'Choose a folder for this chat',
+    buttonLabel: 'Use this folder',
+    properties: ['openDirectory'],
+  })
+  return result.canceled ? null : (result.filePaths[0] ?? null)
+}
+
+async function createWindow(): Promise<void> {  const window = new BrowserWindow({
     width: 1240,
     height: 840,
     minWidth: 720,
