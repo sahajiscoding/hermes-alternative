@@ -34,6 +34,10 @@ const methods = [
   'installUpdate',
   'newPin',
   'removeDevice',
+  'pickFolder',
+  'setWorkspace',
+  'approveStep',
+  'undoStep',
 ]
 
 contextBridge.exposeInMainWorld('hermes', {

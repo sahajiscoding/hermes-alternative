@@ -44,6 +44,29 @@ export interface ProviderState {
   error?: string
 }
 
+/** The tools a model may use while it answers a chat that has a folder. */
+export type ToolName = 'list_files' | 'read_file' | 'search_files' | 'write_file' | 'edit_file'
+
+/** One tool the model used, and what came of it. */
+export interface ToolStep {
+  id: string
+  name: ToolName | string
+  input: Record<string, unknown>
+  /** How far into `content` the reply had got when the model asked for this. */
+  at: number
+  status: 'waiting' | 'done' | 'rejected' | 'failed'
+  /** What was sent back to the model. */
+  result?: string
+  /** The file this step read or wrote, relative to the chat's folder. */
+  path?: string
+  /** What the file held before this step changed it. Absent for reads. */
+  before?: string
+  /** True when the step created the file rather than changing it. */
+  created?: boolean
+  /** Set once the user has put the file back the way it was. */
+  undone?: boolean
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
@@ -54,6 +77,10 @@ export interface ChatMessage {
   error?: string
   /** Why the reply ended early, if it did. */
   cutOff?: 'stopped' | 'length'
+  /** What the model thought before it answered, when the provider shares it. */
+  thinking?: string
+  /** Files it read and changed while writing this reply, in order. */
+  steps?: ToolStep[]
 }
 
 export interface ConversationSummary {
@@ -69,6 +96,8 @@ export interface ConversationSummary {
 export interface Conversation extends ConversationSummary {
   mode: ChatMode
   messages: ChatMessage[]
+  /** Folder on this PC the model may read and change. Null when it’s a plain chat. */
+  workspace?: string | null
 }
 
 export interface Settings {
@@ -78,6 +107,10 @@ export interface Settings {
   mode: ChatMode
   autoCheckUpdates: boolean
   phoneAccess: boolean
+  /** Show what a model thought before it answered, when the provider shares it. */
+  showThinking: boolean
+  /** Folder newly started chats work in. Remembered from the last one picked. */
+  workspace: string | null
 }
 
 export interface UpdateState {
@@ -123,6 +156,8 @@ export interface AppState {
 export type AppEvent =
   /** `at` is where `text` starts in the message, so a client can tell what it already has. */
   | { type: 'delta'; conversationId: string; messageId: string; at: number; text: string }
+  /** The same, for what the model is thinking rather than saying. */
+  | { type: 'thinking'; conversationId: string; messageId: string; at: number; text: string }
   | { type: 'conversation'; conversation: Conversation }
   | { type: 'conversations'; conversations: ConversationSummary[] }
   | { type: 'providers'; providers: ProviderState[] }
@@ -139,6 +174,8 @@ export interface ReplyOptions {
 export interface SendInput extends ReplyOptions {
   conversationId?: string
   text: string
+  /** Folder a newly started chat may work in. Ignored when replying to an existing one. */
+  workspace?: string | null
 }
 
 /** Calls available to both the desktop window and paired phones. */
@@ -171,6 +208,14 @@ export interface DesktopApi {
   installUpdate(): Promise<void>
   newPin(): Promise<void>
   removeDevice(id: string): Promise<void>
+  /** Opens Windows’ folder picker. Resolves with null when it was cancelled. */
+  pickFolder(): Promise<string | null>
+  /** Gives a chat a folder to work in, or takes it away. A null id sets it for new chats. */
+  setWorkspace(conversationId: string | null, path: string | null): Promise<void>
+  /** Lets a change the model asked for go ahead, or refuses it. */
+  approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void>
+  /** Puts a file back the way it was before a step changed it. */
+  undoStep(conversationId: string, stepId: string): Promise<void>
 }
 
 export const CHAT_METHODS = [
@@ -197,6 +242,10 @@ export const DESKTOP_METHODS = [
   'installUpdate',
   'newPin',
   'removeDevice',
+  'pickFolder',
+  'setWorkspace',
+  'approveStep',
+  'undoStep',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

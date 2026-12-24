@@ -35,6 +35,16 @@ function reduce(state: Loaded, action: Action): Loaded {
       )
       return withConversation(state, { ...conversation, messages })
     }
+    case 'thinking': {
+      const conversation = state.conversations[event.conversationId]
+      if (!conversation) return state
+      const messages = conversation.messages.map((message) =>
+        message.id === event.messageId
+          ? { ...message, thinking: (message.thinking ?? '').slice(0, event.at) + event.text }
+          : message,
+      )
+      return withConversation(state, { ...conversation, messages })
+    }
     case 'conversations': {
       const ids = new Set(event.conversations.map(({ id }) => id))
       const kept = Object.entries(state.conversations).filter(([id]) => ids.has(id))

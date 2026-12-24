@@ -8,12 +8,18 @@ import { AssistantMessage, UserMessage } from './message'
 interface Props {
   conversation: Conversation
   providers: ProviderState[]
+  /** False hides what a model thought, at the user's request in Settings. */
+  showThinking: boolean
+  /** False on phones, which can’t reach the files on the PC. */
+  canApprove: boolean
   onEdit: (messageId: string, text: string) => Promise<boolean>
   onRetry: () => void
+  onApprove: (stepId: string, approve: boolean) => void
+  onUndo: (stepId: string) => void
 }
 
 /** Mount with the conversation id as `key`, so each one starts at its newest message. */
-export function Thread({ conversation, providers, onEdit, onRetry }: Props) {
+export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo }: Props) {
   const { messages, busy } = conversation
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -68,7 +74,11 @@ export function Thread({ conversation, providers, onEdit, onRetry }: Props) {
                 model={message.model ? modelName(message.model, providers) : 'Assistant'}
                 streaming={busy && last}
                 last={last}
+                showThinking={showThinking}
+                canApprove={canApprove}
                 onRetry={last && !busy ? onRetry : undefined}
+                onApprove={onApprove}
+                onUndo={onUndo}
               />
             )
           })}

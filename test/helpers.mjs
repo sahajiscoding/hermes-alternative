@@ -20,10 +20,16 @@ export const cipher = {
 
 /**
  * A provider that speaks both real wire formats. `script` decides how it
- * answers: an array of text chunks plus optional behaviour flags.
+ * answers: text chunks, what it was thinking, tools it asks to use, and
+ * behaviour flags. `scripts` hands out one script per request, so a reply
+ * that needs several rounds can be scripted from start to end.
  */
 async function fakeProvider(t) {
-  const provider = { requests: [], script: { chunks: ['Hello', ' there'] } }
+  const provider = {
+    requests: [],
+    script: { chunks: ['Hello', ' there'] },
+    scripts: null,
+  }
 
   const server = http.createServer(async (req, res) => {
     let body = ''
@@ -40,16 +46,13 @@ async function fakeProvider(t) {
     if (key !== GOOD_KEY) return json(401, { error: { message: 'Incorrect API key provided' } })
     if (req.url.includes('/models')) return json(200, { data: provider.models ?? [{ id: 'gpt-test', created: 1 }] })
 
-    const { chunks, hang, errorAfter, status, finish } = provider.script
+    const script = provider.scripts?.length ? provider.scripts.shift() : provider.script
+    const { chunks, thoughts, toolCalls, hang, errorAfter, status, finish } = script
     if (status) return json(status, { error: { message: 'scripted failure' } })
 
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     const anthropic = req.url.endsWith('/messages')
-    const events = chunks.map((text) =>
-      anthropic
-        ? `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text } })}\n\n`
-        : `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`,
-    )
+    const events = buildEvents(anthropic, { chunks, thoughts, toolCalls })
     // Send in 7-byte pieces, so lines and multi-byte characters get split.
     const bytes = Buffer.from(events.join(''))
     for (let i = 0; i < bytes.length; i += 7) {
@@ -78,6 +81,38 @@ async function fakeProvider(t) {
     server.close()
   })
   return provider
+}
+
+const line = (payload) => `data: ${JSON.stringify(payload)}\n\n`
+const block = (payload) => `event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`
+
+/** Turns one script into the bytes a real provider would stream. */
+function buildEvents(anthropic, { chunks = [], thoughts = [], toolCalls = [] }) {
+  const events = []
+  if (anthropic) {
+    if (thoughts.length) {
+      events.push(block({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }))
+      for (const text of thoughts) events.push(block({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: text } }))
+      events.push(block({ type: 'content_block_stop', index: 0 }))
+    }
+    for (const text of chunks) events.push(block({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }))
+    toolCalls.forEach((call, index) => {
+      const at = index + 1
+      events.push(block({ type: 'content_block_start', index: at, content_block: { type: 'tool_use', id: `toolu_${index}`, name: call.name } }))
+      events.push(block({ type: 'content_block_delta', index: at, delta: { type: 'input_json_delta', partial_json: call.arguments } }))
+      events.push(block({ type: 'content_block_stop', index: at }))
+    })
+  } else {
+    for (const text of thoughts) events.push(line({ choices: [{ delta: { reasoning_content: text } }] }))
+    for (const text of chunks) events.push(line({ choices: [{ delta: { content: text } }] }))
+    // Arguments arrive in pieces, and never say which call they belong to by themselves.
+    toolCalls.forEach((call, index) => {
+      const middle = Math.ceil(call.arguments.length / 2)
+      events.push(line({ choices: [{ delta: { tool_calls: [{ index, id: `call_${index}`, function: { name: call.name, arguments: call.arguments.slice(0, middle) } }] } }] }))
+      events.push(line({ choices: [{ delta: { tool_calls: [{ index, function: { arguments: call.arguments.slice(middle) } }] } }] }))
+    })
+  }
+  return events
 }
 
 export async function chatSetup(t, { fetcher } = {}) {

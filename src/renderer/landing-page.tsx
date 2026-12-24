@@ -41,6 +41,7 @@ const FACTS = [
   ['Or nothing leaves your PC', 'Connect Ollama and the model runs on your own machine, offline if you like.'],
   ['Chats stay with you', 'Conversations are saved on your PC and keys are encrypted by Windows. There is no account and no telemetry.'],
   ['Four ways to answer', 'Standard replies, design rules against generic pages, a six-angle review, or a mode that tries to break your work.'],
+  ['It can work on your code', 'Give a chat a folder and the model reads it, then proposes changes you approve one at a time. Every change can be undone.'],
   ['Pick it up on your phone', 'Scan a code on the same Wi-Fi and carry on from the sofa. Off until you turn it on.'],
   ['Updates itself', 'The installed app checks for new versions and installs them when you say so.'],
 ]

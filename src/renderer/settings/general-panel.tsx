@@ -19,6 +19,25 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
   return (
     <>
       <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="thinking">
+          What the model is thinking
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Shows the steps a model goes through before answering, when it shares them. A few models don’t think out loud, so
+          it stays empty for them.
+        </p>
+        <label className="mt-3 flex max-w-md cursor-pointer items-center gap-3 text-sm">
+          <input
+            type="checkbox"
+            checked={settings.showThinking}
+            onChange={(event) => void call(() => desktop.updateSettings({ showThinking: event.target.checked }))}
+            className="size-4 accent-blue"
+          />
+          <span>Show it in replies</span>
+        </label>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
         <p className="font-medium" id="theme">
           Theme
         </p>

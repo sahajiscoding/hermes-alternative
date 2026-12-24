@@ -10,7 +10,10 @@ import type {
   ProviderState,
   ReplyOptions,
   SendInput,
+  ToolStep,
 } from '../../shared/types.js'
+import { openWorkspace, type Workspace } from '../agent/workspace.js'
+import { CHANGES_FILES, TOOLS, runTool } from '../agent/tools.js'
 import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
 import {
@@ -21,12 +24,18 @@ import {
   providerById,
   streamReply,
   type Fetch,
+  type ToolCall,
   type WireMessage,
 } from './providers.js'
 import type { ChatStore } from './store.js'
 
 /** How often streamed text is passed on. Models send far more chunks than a screen can show. */
 const FLUSH_MS = 40
+/** How many times a model may use its tools before it has to answer. */
+const MAX_ROUNDS = 12
+
+/** Phones may chat, but they may never touch the files on this PC. */
+export type Surface = 'desktop' | 'phone'
 
 interface ProviderCache {
   models: ModelInfo[]
@@ -36,6 +45,8 @@ interface ProviderCache {
 export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversations'> {
   private readonly running = new Map<string, AbortController>()
   private readonly cache = new Map<ProviderId, ProviderCache>()
+  /** Changes waiting for the user to say yes or no, by step id. */
+  private readonly approvals = new Map<string, (allowed: boolean) => void>()
 
   constructor(
     private readonly store: ChatStore,
@@ -139,7 +150,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     return this.store.get(id) ?? null
   }
 
-  async send(input: SendInput): Promise<string> {
+  async send(input: SendInput, surface: Surface = 'desktop'): Promise<string> {
     const text = input.text.trim()
     if (!text) throw new ChatError('Write a message first.')
 
@@ -157,6 +168,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         mode: input.mode,
         messages: [],
         busy: false,
+        workspace: surface === 'desktop' ? (input.workspace ?? null) : null,
       }
       this.store.add(conversation)
     }
@@ -164,11 +176,17 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     conversation.messages.push(message('user', text))
     this.store.saveSettings({ model: input.model, mode: input.mode })
     this.emit({ type: 'settings', settings: this.store.settings })
-    this.reply(conversation, input.model)
+    this.reply(conversation, input.model, surface)
     return conversation.id
   }
 
-  async editMessage(conversationId: string, messageId: string, text: string, options: ReplyOptions): Promise<void> {
+  async editMessage(
+    conversationId: string,
+    messageId: string,
+    text: string,
+    options: ReplyOptions,
+    surface: Surface = 'desktop',
+  ): Promise<void> {
     const conversation = this.idle(conversationId)
     const index = conversation.messages.findIndex((entry) => entry.id === messageId && entry.role === 'user')
     if (index < 0) throw new ChatError('That message no longer exists.')
@@ -176,15 +194,15 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     conversation.messages.splice(index, Infinity, message('user', text.trim()))
     if (index === 0) conversation.title = titleFrom(text)
     conversation.mode = options.mode
-    this.reply(conversation, options.model)
+    this.reply(conversation, options.model, surface)
   }
 
-  async regenerate(conversationId: string, options: ReplyOptions): Promise<void> {
+  async regenerate(conversationId: string, options: ReplyOptions, surface: Surface = 'desktop'): Promise<void> {
     const conversation = this.idle(conversationId)
     if (conversation.messages.at(-1)?.role === 'assistant') conversation.messages.pop()
     if (conversation.messages.at(-1)?.role !== 'user') throw new ChatError('There is nothing to answer yet.')
     conversation.mode = options.mode
-    this.reply(conversation, options.model)
+    this.reply(conversation, options.model, surface)
   }
 
   async stop(conversationId: string): Promise<void> {
@@ -229,11 +247,67 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     for (const controller of this.running.values()) controller.abort()
   }
 
+  // --- The folder a chat works in ------------------------------------------
+
+  /** Gives a chat a folder, or takes it away. A null id sets the one new chats start with. */
+  async setWorkspace(conversationId: string | null, folder: string | null): Promise<void> {
+    const chosen = folder?.trim() || null
+    // Opening it is the check: it throws a message worth showing if it isn't a folder.
+    if (chosen) openWorkspace(chosen)
+
+    if (!conversationId) {
+      this.emit({ type: 'settings', settings: this.store.saveSettings({ workspace: chosen }) })
+      return
+    }
+    const conversation = this.idle(conversationId)
+    conversation.workspace = chosen
+    this.changed(conversation)
+  }
+
+  /** Lets a change the model asked for go ahead, or refuses it. */
+  async approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void> {
+    const conversation = this.require(conversationId)
+    const step = findStep(conversation, stepId)
+    if (!step) throw new ChatError('That step is no longer part of this chat.')
+    const answer = this.approvals.get(stepId)
+    if (!answer) throw new ChatError('That change isn’t waiting for an answer any more.')
+    answer(approve)
+  }
+
+  /** Puts a file back the way it was before the model changed it. */
+  async undoStep(conversationId: string, stepId: string): Promise<void> {
+    const conversation = this.idle(conversationId)
+    const step = findStep(conversation, stepId)
+    if (!step?.path) throw new ChatError('That step didn’t change a file.')
+    if (step.status !== 'done') throw new ChatError('That change was never made.')
+    if (step.undone) throw new ChatError('That change has already been undone.')
+    if (step.before === undefined && !step.created) throw new ChatError('That step didn’t change a file.')
+    const workspace = this.workspaceFor(conversation, 'desktop')
+    if (!workspace) throw new ChatError('This chat has no folder any more.')
+
+    workspace.undo(step.path, step.created ? null : (step.before ?? ''))
+    step.undone = true
+    // The model has to be told, or it will carry on believing its change is there.
+    step.result = `${step.result ?? ''}\nThe user put ${step.path} back the way it was.`.trim()
+    this.changed(conversation)
+  }
+
+  /** Null unless this is the desktop and the chat has a folder. */
+  private workspaceFor(conversation: Conversation, surface: Surface): Workspace | null {
+    if (surface !== 'desktop' || !conversation.workspace) return null
+    try {
+      return openWorkspace(conversation.workspace)
+    } catch (error) {
+      // The folder was moved, renamed or deleted since it was picked.
+      console.error('[workspace] Can’t open the folder for this chat:', error)
+      return null
+    }
+  }
+
   // --- Replies -------------------------------------------------------------
 
   /** Runs in the background. Every outcome ends up in the conversation itself. */
-  private reply(conversation: Conversation, model: ModelRef): void {
-    const messages = toWire(conversation.messages)
+  private reply(conversation: Conversation, model: ModelRef, surface: Surface): void {
     const answer: ChatMessage = { ...message('assistant', ''), model }
     const controller = new AbortController()
     this.running.set(conversation.id, controller)
@@ -243,16 +317,39 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     conversation.messages.push(answer)
     this.announce(conversation)
 
-    let pending = ''
+    const workspace = this.workspaceFor(conversation, surface)
+
+    let said = ''
+    let thought = ''
     let timer: NodeJS.Timeout | undefined
     const flush = () => {
       clearTimeout(timer)
       timer = undefined
-      if (!pending) return
-      const text = pending
-      pending = ''
-      const at = answer.content.length - text.length
-      this.emit({ type: 'delta', conversationId: conversation.id, messageId: answer.id, at, text })
+      if (said) {
+        const text = said
+        said = ''
+        this.emit({
+          type: 'delta',
+          conversationId: conversation.id,
+          messageId: answer.id,
+          at: answer.content.length - text.length,
+          text,
+        })
+      }
+      if (thought) {
+        const text = thought
+        thought = ''
+        this.emit({
+          type: 'thinking',
+          conversationId: conversation.id,
+          messageId: answer.id,
+          at: (answer.thinking ?? '').length - text.length,
+          text,
+        })
+      }
+    }
+    const later = () => {
+      timer ??= setTimeout(flush, FLUSH_MS)
     }
 
     // Stopping mustn't depend on how quickly the connection notices.
@@ -265,29 +362,72 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       const provider = providerById(model.provider)
       const credentials = this.credentials.get(model.provider)
       if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
-      const stream = streamReply(
-        provider,
-        credentials,
-        {
-          model: model.id,
-          maxOutput: this.cache.get(model.provider)?.models.find((entry) => entry.id === model.id)?.maxOutput,
-          system: systemPrompt(conversation.mode, this.store.settings.instructions),
-          messages,
-          signal: controller.signal,
-        },
-        this.fetcher,
-      )
-      for (;;) {
-        const step = await Promise.race([stream.next(), stopped])
-        if (step.done) {
-          if (step.value) answer.cutOff = step.value
-          break
+
+      // Not every model will take tools. If one refuses them, carry on as a plain chat.
+      let offerTools = workspace !== null
+
+      // Each round is one request. It ends when the model answers instead of asking for a tool.
+      for (let round = 0; round < MAX_ROUNDS; round++) {
+        // The answer so far is part of the history, so the model sees its own earlier turns.
+        const history = conversation.messages.filter((entry) => entry !== answer)
+        const stream = streamReply(
+          provider,
+          credentials,
+          {
+            model: model.id,
+            maxOutput: this.cache.get(model.provider)?.models.find((entry) => entry.id === model.id)?.maxOutput,
+            system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name),
+            messages: toWire([...history, answer]),
+            tools: offerTools ? TOOLS : undefined,
+            signal: controller.signal,
+          },
+          this.fetcher,
+        )
+
+        const calls: ToolCall[] = []
+        let heard = false
+        try {
+          for (;;) {
+            const step = await Promise.race([stream.next(), stopped])
+            if (step.done) {
+              if (step.value) answer.cutOff = step.value
+              break
+            }
+            const chunk = step.value
+            heard = true
+            if (chunk.kind === 'text') {
+              answer.content += chunk.text
+              said += chunk.text
+              later()
+            } else if (chunk.kind === 'thinking') {
+              answer.thinking = (answer.thinking ?? '') + chunk.text
+              thought += chunk.text
+              later()
+            } else {
+              // Hand over what has arrived, then start a fresh line for when the reply carries on.
+              flush()
+              if (answer.content && !/\s$/.test(answer.content)) answer.content += '\n\n'
+              calls.push(chunk.call)
+            }
+          }
+        } catch (error) {
+          // The model was refused before it said anything, because it can't do tools.
+          // Ask again without them: the system prompt has already told it to say so.
+          if (round === 0 && offerTools && !heard && !controller.signal.aborted && refusesTools(error)) {
+            offerTools = false
+            continue
+          }
+          throw error
         }
-        answer.content += step.value
-        pending += step.value
-        timer ??= setTimeout(flush, FLUSH_MS)
+        flush()
+
+        if (!offerTools || calls.length === 0) break
+        for (const call of calls) await this.useTool(workspace!, conversation, answer, call, controller.signal)
       }
-      if (!answer.content) throw new ChatError(`${provider.name} sent an empty reply. Try again.`)
+      // Twelve rounds of tools and still nothing to read is a failure, not an answer.
+      if (!answer.content.trim() && !answer.steps?.length) {
+        throw new ChatError(`${provider.name} sent an empty reply. Try again.`)
+      }
     }
 
     void run()
@@ -306,6 +446,80 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         if (this.store.get(conversation.id)) this.changed(conversation)
         else this.emit({ type: 'conversations', conversations: this.store.summaries() })
       })
+  }
+
+  /** Runs one tool the model asked for. A change to a file waits for the user first. */
+  private async useTool(
+    workspace: Workspace,
+    conversation: Conversation,
+    answer: ChatMessage,
+    call: ToolCall,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const step: ToolStep = {
+      id: call.id || crypto.randomUUID(),
+      name: call.name,
+      input: call.input,
+      at: answer.content.length,
+      status: 'waiting',
+    }
+    ;(answer.steps ??= []).push(step)
+    if (CHANGES_FILES.has(call.name)) this.lookBefore(workspace, step, call)
+    this.announce(conversation)
+
+    try {
+      if (call.error) throw new ChatError(call.error)
+      if (CHANGES_FILES.has(call.name) && !(await this.waitForUser(step, signal))) {
+        step.status = 'rejected'
+        step.result = 'The user did not allow this change. Ask what they would prefer, or answer without touching the file.'
+        this.announce(conversation)
+        return
+      }
+      const outcome = runTool(workspace, call.name, call.input)
+      step.status = 'done'
+      step.result = outcome.result
+      if (outcome.path !== undefined) step.path = outcome.path
+      if (outcome.before !== undefined) step.before = outcome.before
+      if (outcome.created) step.created = true
+    } catch (error) {
+      step.status = signal.aborted ? 'rejected' : 'failed'
+      step.result = signal.aborted ? 'The reply was stopped before this was done.' : messageOf(error)
+    }
+    this.announce(conversation)
+  }
+
+  /**
+   * Reads the file a change is about to touch, so the user can be shown the difference
+   * before anything happens. A file that can't be read here will fail in a moment anyway,
+   * with a message that says why.
+   */
+  private lookBefore(workspace: Workspace, step: ToolStep, call: ToolCall): void {
+    const target = typeof call.input.path === 'string' ? call.input.path.trim() : ''
+    if (!target) return
+    try {
+      const current = workspace.readExisting(target)
+      step.path = target
+      if (current === null) step.created = true
+      else step.before = current
+    } catch {
+      // Outside the folder, or not a file. The tool itself will explain.
+    }
+  }
+
+  /** Resolves once the user has allowed or refused a change. Stopping counts as a refusal. */
+  private waitForUser(step: ToolStep, signal: AbortSignal): Promise<boolean> {
+    // A listener added to a signal that has already fired would never be called.
+    if (signal.aborted) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      const done = (allowed: boolean) => {
+        this.approvals.delete(step.id)
+        signal.removeEventListener('abort', onAbort)
+        resolve(allowed)
+      }
+      const onAbort = () => done(false)
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.approvals.set(step.id, done)
+    })
   }
 
   private require(id: string): Conversation {
@@ -335,22 +549,67 @@ function message(role: ChatMessage['role'], content: string): ChatMessage {
   return { id: crypto.randomUUID(), role, content, createdAt: Date.now() }
 }
 
+const findStep = (conversation: Conversation, stepId: string): ToolStep | undefined =>
+  conversation.messages.flatMap((entry) => entry.steps ?? []).find((step) => step.id === stepId)
+
 export function titleFrom(text: string): string {
   const line = text.replace(/```[\s\S]*?(```|$)/g, ' ').replace(/\s+/g, ' ').trim() || 'Code'
   if (line.length <= 48) return line
   return `${line.slice(0, 48).replace(/\s+\S*$/, '')}…`
 }
 
-/** Failed replies leave gaps, and some models insist on strictly alternating roles. */
+/**
+ * Turns a chat into the turns a provider understands. A reply that used tools is
+ * spread back out into what it was made of: what the model said, the calls it
+ * made, and what came back. Thinking is left out on purpose — it is shown to the
+ * reader but never sent back.
+ *
+ * Failed replies leave gaps, and some models insist on strictly alternating roles.
+ */
 export function toWire(messages: ChatMessage[]): WireMessage[] {
   const wire: WireMessage[] = []
-  for (const { role, content } of messages) {
-    if (!content) continue
+  const addText = (role: 'user' | 'assistant', text: string) => {
+    if (!text) return
     const previous = wire.at(-1)
-    if (previous?.role === role) previous.content += `\n\n${content}`
-    else wire.push({ role, content })
+    // Two messages in a row from the same side are joined, unless the first one asked for a tool.
+    if (previous?.role === role && !(previous.role === 'assistant' && previous.toolCalls?.length)) {
+      previous.content += `\n\n${text}`
+    } else wire.push({ role, content: text })
+  }
+
+  for (const entry of messages) {
+    if (entry.role === 'user') {
+      addText('user', entry.content)
+      continue
+    }
+    const steps = entry.steps ?? []
+    let cursor = 0
+    for (let i = 0; i < steps.length; ) {
+      // Calls asked for at the same point in the reply belong to the same turn.
+      const here = steps[i].at
+      const together = steps.filter((step) => step.at === here)
+      i += together.length
+      const stop = Math.min(Math.max(here, cursor), entry.content.length)
+      const text = entry.content.slice(cursor, stop)
+      cursor = Math.max(cursor, stop)
+      wire.push({
+        role: 'assistant',
+        content: text,
+        toolCalls: together.map((step) => ({ id: step.id, name: step.name, input: step.input })),
+      })
+      for (const step of together) {
+        wire.push({ role: 'tool', toolCallId: step.id, content: step.result ?? 'Nothing came back.' })
+      }
+    }
+    addText('assistant', entry.content.slice(cursor))
   }
   return wire
+}
+
+/** Whether the reply failed because this model won't take tools, rather than for any other reason. */
+function refusesTools(error: unknown): boolean {
+  if (!(error instanceof ChatError)) return false
+  return /refused the request \((?:400|404|422)\)|\btools?\b|\bfunction.?call/i.test(error.message)
 }
 
 function messageOf(error: unknown): string {

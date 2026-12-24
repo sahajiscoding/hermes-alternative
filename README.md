@@ -21,16 +21,19 @@ Coming from 1.0.x? Those versions can't update themselves, so download this one 
 - Keeps your chats: search, rename, pin and delete.
 - Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Mistral, xAI, Cerebras, Moonshot (Kimi), Ollama, and any server with an OpenAI-style API. The model list always comes from the provider.
 - Has four modes, which change the instructions sent to the model: Standard, Anti-slop, Six angles and Crash-out. You can also write instructions of your own for every chat.
+- Shows what a model thought before it answered, when the provider shares it. Collapse it, or turn it off entirely under **Settings → General**.
+- **Works in a folder.** Pick one and the chat becomes a coding agent: the model can list, read and search the files in it, then propose changes. Nothing is written until you approve the exact change, and every change can be put back with one click.
 - Checks for updates when it starts and every four hours. You decide when to download and restart. Turn it off, or check by hand, under **Settings → Updates**.
 - Opens on your phone over Wi-Fi.
 
-It only chats. It doesn't read your files or run commands.
+It never runs a command, and it can't reach outside the folder you give it. Chats without a folder only chat, exactly as before.
 
 ## Your data
 
 - Chats and settings are in `%APPDATA%\hermes-alternative\data`. There is no account and no telemetry.
 - API keys are encrypted with Windows DPAPI through Electron's `safeStorage`. They stay in the main process and are never shown to the window or your phone.
 - Messages go straight from your PC to the provider you picked. With Ollama they don't leave it.
+- A chat with a folder can only see inside that folder. Paths that point outside it are refused, `.git` is off limits, and a phone never gets file access at all.
 - The update check asks `api.github.com` for the newest release.
 
 ## Use it on your phone
