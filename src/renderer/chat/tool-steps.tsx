@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Brain, Check, ChevronRight, FileText, FolderOpen, Pencil, Search, Undo2, X } from 'lucide-react'
+import { Brain, Check, ChevronRight, FileText, Files, FolderOpen, ListTodo, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
 import { lineDiff, onlyChanges } from '../lib/diff'
 import { cn } from '../lib/utils'
@@ -33,18 +33,28 @@ export function Thinking({ text, streaming }: { text: string; streaming: boolean
 
 const ICONS: Record<string, typeof FileText> = {
   list_files: FolderOpen,
+  glob_files: Files,
   read_file: FileText,
   search_files: Search,
+  update_todos: ListTodo,
+  run_command: Terminal,
   write_file: FileText,
   edit_file: Pencil,
+  save_memory: Brain,
+  create_skill: Sparkles,
 }
 
 const VERBS: Record<string, string> = {
   list_files: 'Looked at',
+  glob_files: 'Found files matching',
   read_file: 'Read',
   search_files: 'Searched for',
+  update_todos: 'Planned',
+  run_command: 'Ran',
   write_file: 'Wrote',
   edit_file: 'Changed',
+  save_memory: 'Saved a lesson to',
+  create_skill: 'Created a skill',
 }
 
 /** The files a reply touched, and any change still waiting for an answer. */
@@ -84,9 +94,16 @@ function Step({
   const Icon = ICONS[step.name] ?? FileText
   const name = step.path ?? (typeof step.input.path === 'string' ? step.input.path : undefined)
   const waiting = step.status === 'waiting' && isChange(step)
-  const label = `${VERBS[step.name] ?? step.name} ${
-    step.name === 'search_files' ? `“${String(step.input.query ?? '')}”` : (name ?? 'the folder')
-  }`
+  const label =
+    step.name === 'search_files'
+      ? `Searched for “${String(step.input.query ?? '')}”`
+      : step.name === 'run_command'
+        ? `Ran ${String(step.input.command ?? '')}`
+        : step.name === 'save_memory'
+          ? 'Saved a lesson to memory'
+          : step.name === 'create_skill'
+            ? `Created the skill “${String(step.input.name ?? '')}”`
+            : `${VERBS[step.name] ?? step.name} ${name ?? 'the folder'}`
 
   return (
     <div
@@ -103,10 +120,15 @@ function Step({
       >
         <Icon className={cn('size-4 shrink-0', waiting ? 'text-blue' : 'text-muted')} />
         <span className={cn('min-w-0 flex-1 truncate', step.status === 'failed' && 'text-red')}>
-          {step.status === 'rejected' ? 'Not changed: ' : ''}
+          {step.status === 'rejected' ? (step.name === 'run_command' ? 'Didn’t run: ' : 'Not changed: ') : ''}
           {label}
           {step.undone && ' (undone)'}
         </span>
+        {step.auto && (
+          <span className="shrink-0 rounded-full bg-blue/10 px-1.5 py-0.5 text-[11px] font-medium text-blue" title="Ran without asking, because auto-approve is on">
+            Auto
+          </span>
+        )}
         {step.status === 'done' && !step.undone && <Check className="size-4 shrink-0 text-muted" />}
         {step.status === 'rejected' && <X className="size-4 shrink-0 text-muted" />}
         {step.status === 'failed' && <X className="size-4 shrink-0 text-red" />}
@@ -116,7 +138,8 @@ function Step({
       {open && (
         <div className="space-y-2 border-t border-line px-3 py-2.5">
           {isChange(step) && <Difference step={step} />}
-          {!isChange(step) && step.result && (
+          {step.name === 'update_todos' && <Todos step={step} />}
+          {!isChange(step) && step.name !== 'update_todos' && step.result && (
             <pre className="max-h-56 overflow-auto text-xs leading-relaxed whitespace-pre-wrap text-muted wrap-anywhere">
               {step.result}
             </pre>
@@ -129,15 +152,19 @@ function Step({
       {waiting && (
         <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-2.5">
           <p className="mr-auto text-sm">
-            {canApprove ? 'Let this change be made?' : 'Approve this change in Hermes on your PC.'}
+            {canApprove
+              ? step.name === 'run_command'
+                ? 'Run this on your PC?'
+                : 'Let this change be made?'
+              : 'Approve this in Hermes on your PC.'}
           </p>
           {canApprove && onApprove && (
             <>
               <Button className="h-8" onClick={() => onApprove(step.id, false)}>
-                Don’t change it
+                {step.name === 'run_command' ? 'Don’t run it' : 'Don’t change it'}
               </Button>
               <Button kind="primary" className="h-8" onClick={() => onApprove(step.id, true)}>
-                Make the change
+                {step.name === 'run_command' ? 'Run it' : 'Make the change'}
               </Button>
             </>
           )}
@@ -156,9 +183,32 @@ function Step({
   )
 }
 
-const isChange = (step: ToolStep) => step.name === 'write_file' || step.name === 'edit_file'
+const isChange = (step: ToolStep) =>
+  step.name === 'write_file' || step.name === 'edit_file' || step.name === 'save_memory' || step.name === 'create_skill'
 
 const changedAFile = (step: ToolStep) => step.status === 'done' && (step.before !== undefined || step.created === true)
+
+/** The plan a reply set itself, with each step ticked off as it went. */
+function Todos({ step }: { step: ToolStep }) {
+  const todos = Array.isArray(step.input.todos) ? (step.input.todos as { content?: unknown; status?: unknown }[]) : []
+  if (todos.length === 0) return null
+  return (
+    <ul className="space-y-1.5">
+      {todos.map((todo, index) => (
+        <li key={index} className="flex items-start gap-2 text-sm">
+          {todo.status === 'done' ? (
+            <Check className="mt-0.5 size-4 shrink-0 text-blue" />
+          ) : (
+            <span className="mt-1.5 size-2.5 shrink-0 rounded-full border border-current text-muted max-sm:size-2" />
+          )}
+          <span className={todo.status === 'done' ? 'text-muted line-through' : todo.status === 'in_progress' ? 'font-medium' : 'text-muted'}>
+            {String(todo.content ?? '')}
+          </span>
+        </li>
+      ))}
+    </ul>
+  )
+}
 
 /** Shows what the file holds now and what it would hold afterwards. */
 function Difference({ step }: { step: ToolStep }) {
@@ -212,6 +262,26 @@ function Difference({ step }: { step: ToolStep }) {
 /** What the file would look like once this step has run. */
 function proposed(step: ToolStep): string | null {
   if (step.name === 'write_file') return typeof step.input.content === 'string' ? step.input.content : null
+  if (step.name === 'save_memory') {
+    const note = typeof step.input.note === 'string' ? step.input.note.trim() : ''
+    if (!note) return null
+    const stamp = new Date().toISOString().slice(0, 10)
+    const entry = `- (${stamp}) ${note}`
+    const before = step.before ?? ''
+    return before ? `${before.replace(/\s*$/, '')}\n${entry}\n` : `# What this folder has learned\n\n${entry}\n`
+  }
+  if (step.name === 'create_skill') {
+    const title = typeof step.input.name === 'string' ? step.input.name.trim() : ''
+    const steps = typeof step.input.instructions === 'string' ? step.input.instructions.trim() : ''
+    if (!title || !steps) return null
+    const slug =
+      title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'skill'
+    const about = typeof step.input.description === 'string' && step.input.description.trim() ? step.input.description.trim() : title
+    return `---\nname: ${slug}\ndescription: ${about}\n---\n\n# ${title}\n\n${steps}\n`
+  }
   if (step.name === 'edit_file') {
     const before = step.before ?? ''
     const find = typeof step.input.find === 'string' ? step.input.find : ''

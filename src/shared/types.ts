@@ -45,7 +45,17 @@ export interface ProviderState {
 }
 
 /** The tools a model may use while it answers a chat that has a folder. */
-export type ToolName = 'list_files' | 'read_file' | 'search_files' | 'write_file' | 'edit_file'
+export type ToolName =
+  | 'list_files'
+  | 'glob_files'
+  | 'read_file'
+  | 'search_files'
+  | 'update_todos'
+  | 'run_command'
+  | 'write_file'
+  | 'edit_file'
+  | 'save_memory'
+  | 'create_skill'
 
 /** One tool the model used, and what came of it. */
 export interface ToolStep {
@@ -65,6 +75,8 @@ export interface ToolStep {
   created?: boolean
   /** Set once the user has put the file back the way it was. */
   undone?: boolean
+  /** True when this step ran without asking, because auto-approve is on. */
+  auto?: boolean
 }
 
 export interface ChatMessage {
@@ -111,6 +123,11 @@ export interface Settings {
   showThinking: boolean
   /** Folder newly started chats work in. Remembered from the last one picked. */
   workspace: string | null
+  /**
+   * Let a folder chat write files and run commands — including installs —
+   * without asking each time. Off by default; phones never get tools at all.
+   */
+  autoApprove: boolean
 }
 
 export interface UpdateState {

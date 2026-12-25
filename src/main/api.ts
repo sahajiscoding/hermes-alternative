@@ -110,7 +110,7 @@ const providerForPhone = ({ id, name, needs, connected, models }: ProviderState)
   models,
 })
 
-const settingsForPhone = (settings: Settings): Settings => ({ ...settings, instructions: '', workspace: null })
+const settingsForPhone = (settings: Settings): Settings => ({ ...settings, instructions: '', workspace: null, autoApprove: false })
 
 /** A phone sees what was said, never where on this PC it was said about. */
 const forPhoneConversation = (conversation: Conversation): Conversation => ({ ...conversation, workspace: null })

@@ -22,18 +22,20 @@ Coming from 1.0.x? Those versions can't update themselves, so download this one 
 - Works with Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Mistral, xAI, Cerebras, Moonshot (Kimi), Ollama, and any server with an OpenAI-style API. The model list always comes from the provider.
 - Has four modes, which change the instructions sent to the model: Standard, Anti-slop, Six angles and Crash-out. You can also write instructions of your own for every chat.
 - Shows what a model thought before it answered, when the provider shares it. Collapse it, or turn it off entirely under **Settings → General**.
-- **Works in a folder.** Pick one and the chat becomes a coding agent: the model can list, read and search the files in it, then propose changes. Nothing is written until you approve the exact change, and every change can be put back with one click.
+- **Works in a folder.** Pick one and the chat becomes a coding agent, in the manner of Claude Code: the model lists, globs, reads and searches the files, keeps a plan, proposes changes, and runs commands — builds, tests, git, installs. Nothing is written or run until you approve the exact change, and every file change can be put back with one click. Turn on **Auto-approve** under **Settings → General** and it stops asking altogether.
+- **It learns the folder.** Lessons worth keeping go to `.hermes/memory.md`, reusable steps become skills under `.hermes/skills/`, and `AGENTS.md`, `HERMES.md` or `CLAUDE.md` at the folder's root are read at the start of every chat — so the next conversation starts out knowing what this one figured out.
 - Checks for updates when it starts and every four hours. You decide when to download and restart. Turn it off, or check by hand, under **Settings → Updates**.
 - Opens on your phone over Wi-Fi.
 
-It never runs a command, and it can't reach outside the folder you give it. Chats without a folder only chat, exactly as before.
+Commands start in the folder you gave it and run as you, with your permissions — that's the point of approval, and of auto-approve being off by default. The file tools themselves can't leave the folder. Chats without a folder only chat, exactly as before.
 
 ## Your data
 
 - Chats and settings are in `%APPDATA%\hermes-alternative\data`. There is no account and no telemetry.
 - API keys are encrypted with Windows DPAPI through Electron's `safeStorage`. They stay in the main process and are never shown to the window or your phone.
 - Messages go straight from your PC to the provider you picked. With Ollama they don't leave it.
-- A chat with a folder can only see inside that folder. Paths that point outside it are refused, `.git` is off limits, and a phone never gets file access at all.
+- A chat with a folder can only read and write inside that folder. Paths that point outside it are refused, `.git` is off limits, and a phone never gets file or command access at all.
+- Commands run on this PC as the signed-in user, starting in the folder. An approved (or auto-approved) command can do anything your account can — install packages included — which is why both are off until you say so.
 - The update check asks `api.github.com` for the newest release.
 
 ## Use it on your phone

@@ -22,6 +22,16 @@ const MAX_READ = 60_000
 const MAX_LIST = 400
 const MAX_HITS = 60
 const MAX_SEARCH_BYTES = 1_000_000
+const MAX_GLOB = 400
+
+/** Where this folder keeps what it has learned, like Hermes Agent's memory and skills. */
+export const MEMORY_PATH = '.hermes/memory.md'
+export const SKILLS_DIR = '.hermes/skills'
+
+/** Project rule files a chat should start by reading, in the order they are offered. */
+const CONTEXT_FILES = ['AGENTS.md', 'HERMES.md', 'CLAUDE.md']
+const MAX_CONTEXT_FILE = 8_000
+const MAX_CONTEXT_TOTAL = 24_000
 
 export interface FileEntry {
   path: string
@@ -164,6 +174,38 @@ export class Workspace {
     return hits
   }
 
+  /** Finds files by pattern, like Claude Code's Glob tool. */
+  glob(pattern: unknown): string[] {
+    const wanted = String(pattern ?? '').trim().replace(/\\/g, '/')
+    if (!wanted) throw new ChatError('Say which files to look for, like “**/*.ts”.')
+    if (wanted.includes('\0')) throw new ChatError('That pattern contains a null byte.')
+    const matchesGlob = globToRegExp(wanted)
+    const found: string[] = []
+    const walk = (folder: string, depth: number) => {
+      if (found.length >= MAX_GLOB || depth > 8) return
+      let entries: fs.Dirent[]
+      try {
+        entries = fs.readdirSync(folder, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (found.length >= MAX_GLOB) return
+        if (entry.isSymbolicLink()) continue
+        const full = path.join(folder, entry.name)
+        const shown = path.relative(this.root, full).split(path.sep).join('/')
+        if (entry.isDirectory()) {
+          if (SKIP.has(entry.name) || entry.name.startsWith('.')) continue
+          walk(full, depth + 1)
+        } else if (entry.isFile() && matchesGlob.test(shown)) {
+          found.push(shown)
+        }
+      }
+    }
+    walk(this.root, 0)
+    return found
+  }
+
   /** Creates the file, or replaces what is in it. */
   write(file: unknown, content: unknown): Change {
     const { full, shown } = this.resolveForWrite(file)
@@ -195,6 +237,75 @@ export class Workspace {
     return { path: shown, before }
   }
 
+  /**
+   * Project rules plus what this folder has learned, gathered for the system prompt.
+   * AGENTS.md / HERMES.md / CLAUDE.md first, then the learned memory. Capped, so a
+   * huge file can't crowd the chat out.
+   */
+  contextFiles(): string {
+    const parts: string[] = []
+    let total = 0
+    const take = (label: string, text: string) => {
+      if (total >= MAX_CONTEXT_TOTAL || !text.trim()) return
+      const clipped = text.slice(0, Math.min(MAX_CONTEXT_FILE, MAX_CONTEXT_TOTAL - total))
+      parts.push(`## ${label}\n${clipped.trim()}`)
+      total += clipped.length
+    }
+    for (const name of CONTEXT_FILES) {
+      const text = this.readExisting(name)
+      if (text !== null) take(name, text)
+    }
+    const memory = this.readExisting(MEMORY_PATH)
+    if (memory !== null) take('Learned memory (.hermes/memory.md)', memory)
+    return parts.join('\n\n')
+  }
+
+  /** The skills this folder has taught earlier sessions, name and one-line description. */
+  skillsIndex(): { name: string; description: string }[] {
+    const dir = path.join(this.root, SKILLS_DIR)
+    let folders: fs.Dirent[]
+    try {
+      folders = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return []
+    }
+    const skills: { name: string; description: string }[] = []
+    for (const folder of folders.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!folder.isDirectory()) continue
+      const text = this.readExisting(`${SKILLS_DIR}/${folder.name}/SKILL.md`)
+      if (text === null) continue
+      const described = text.match(/^description:\s*(.+)$/m)?.[1]?.trim()
+      const named = text.match(/^name:\s*(.+)$/m)?.[1]?.trim()
+      skills.push({ name: named || folder.name, description: described || 'A skill this folder taught earlier.' })
+    }
+    return skills
+  }
+
+  /** Appends one lesson to the folder's memory. Returns the change, so it can be shown and undone. */
+  saveMemory(note: unknown): Change {
+    const lesson = String(note ?? '').trim()
+    if (!lesson) throw new ChatError('save_memory needs the lesson as “note”.')
+    if (lesson.length > 4_000) throw new ChatError('That lesson is too long. Keep it to a line or two.')
+    const before = this.readExisting(MEMORY_PATH)
+    const stamp = new Date().toISOString().slice(0, 10)
+    const entry = `- (${stamp}) ${lesson}`
+    const after = before ? `${before.replace(/\s*$/, '')}\n${entry}\n` : `# What this folder has learned\n\n${entry}\n`
+    const change = this.write(MEMORY_PATH, after)
+    return { ...change, path: MEMORY_PATH }
+  }
+
+  /** Writes a reusable skill — the steps that worked — where later chats can find it. */
+  createSkill(name: unknown, description: unknown, instructions: unknown): Change {
+    const title = String(name ?? '').trim()
+    if (!title) throw new ChatError('create_skill needs a “name”.')
+    const slug = skillSlug(title)
+    const steps = String(instructions ?? '').trim()
+    if (!steps) throw new ChatError('create_skill needs the steps as “instructions”.')
+    const about = String(description ?? '').trim() || title
+    const pathShown = `${SKILLS_DIR}/${slug}/SKILL.md`
+    return this.write(pathShown, skillFile(slug, about, title, steps))
+  }
+
   /** Puts a file back as it was. `before` null removes a file that was created. */
   undo(file: unknown, before: string | null): void {
     const { full } = this.resolveForWrite(file)
@@ -205,6 +316,50 @@ export class Workspace {
     fs.mkdirSync(path.dirname(full), { recursive: true })
     fs.writeFileSync(full, before, 'utf8')
   }
+}
+
+/** Turns a skill title into the folder name it lives under. */
+export function skillSlug(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'skill'
+  )
+}
+
+/** The file a skill is stored as: a name, a one-line description, then the steps. */
+export function skillFile(slug: string, about: string, title: string, steps: string): string {
+  return `---\nname: ${slug}\ndescription: ${about}\n---\n\n# ${title}\n\n${steps}\n`
+}
+
+/** "**" crosses folders, "*" stays in one, "?" is a single character. */
+function globToRegExp(pattern: string): RegExp {
+  let source = ''
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i]
+    if (char === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          source += '(?:.*/)?'
+          i += 2
+        } else {
+          source += '.*'
+          i++
+        }
+      } else {
+        source += '[^/]*'
+      }
+    } else if (char === '?') {
+      source += '[^/]'
+    } else if ('.+^${}()|[]\\'.includes(char)) {
+      source += `\\${char}`
+    } else {
+      source += char
+    }
+  }
+  return new RegExp(`^${source}$`)
 }
 
 /** Resolves as much of the path as exists, so a file that isn't there yet still gets checked. */

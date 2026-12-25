@@ -218,6 +218,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         <WorkspacePicker
           folder={folder}
           available={!!desktop}
+          autoApprove={app.settings.autoApprove}
           busy={conversation?.busy ?? false}
           onPick={onPickFolder}
           onClear={onClearFolder}
