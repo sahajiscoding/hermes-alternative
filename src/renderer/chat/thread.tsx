@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown } from 'lucide-react'
+import type { ArtifactFile } from '../../shared/artifacts'
 import type { Conversation, ProviderState } from '../../shared/types'
 import { modelName } from '../lib/models'
 import { Button } from '../ui'
@@ -16,10 +17,12 @@ interface Props {
   onRetry: () => void
   onApprove: (stepId: string, approve: boolean) => void
   onUndo: (stepId: string) => void
+  /** Saves a reply's files into a folder the user picks. Absent on phones, and while busy. */
+  onSaveFiles?: (files: ArtifactFile[]) => void
 }
 
 /** Mount with the conversation id as `key`, so each one starts at its newest message. */
-export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo }: Props) {
+export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles }: Props) {
   const { messages, busy } = conversation
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -79,6 +82,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
                 onRetry={last && !busy ? onRetry : undefined}
                 onApprove={onApprove}
                 onUndo={onUndo}
+                onSaveFiles={busy ? undefined : onSaveFiles}
               />
             )
           })}

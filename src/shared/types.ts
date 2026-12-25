@@ -79,6 +79,12 @@ export interface ToolStep {
   auto?: boolean
 }
 
+export interface ArtifactFile {
+  /** Where the file goes, relative to the folder the user picks. */
+  path: string
+  content: string
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
@@ -233,6 +239,11 @@ export interface DesktopApi {
   approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void>
   /** Puts a file back the way it was before a step changed it. */
   undoStep(conversationId: string, stepId: string): Promise<void>
+  /**
+   * Saves files out of a plain reply into a folder the user just picked —
+   * the no-folder path: the chat builds, then asks where it belongs.
+   */
+  saveFiles(folder: string, files: ArtifactFile[]): Promise<string[]>
 }
 
 export const CHAT_METHODS = [
@@ -263,6 +274,7 @@ export const DESKTOP_METHODS = [
   'setWorkspace',
   'approveStep',
   'undoStep',
+  'saveFiles',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void
