@@ -53,12 +53,13 @@ export function systemPrompt(mode: ChatMode, instructions: string, folder?: stri
       context?.autoApprove
         ? 'The user has turned on auto-approve: file changes and commands run immediately, without asking. Work steadily, but never run anything destructive, and never reach for credentials or keys.'
         : 'The user sees every file change and command before it happens and decides. Say in a line what you are about to do, then ask for the tool.',
+      'Act first, deliberate second: open with a one-line statement of what you are building, or an update_todos call, then work step by step. Do not spend a long silent stretch thinking before your first visible action, and keep the thinking between steps short — prefer making the next tool call.',
       'The folder learns. Project context and earlier lessons are included below when there are any. After a tricky task that went well, call save_memory with the lesson in a line or two, and create_skill when the steps are worth repeating — later chats in this folder will find them.',
       'Some models cannot call tools. If yours cannot, say so plainly and answer in text.',
     ].join(' '),
     !folder && [
       'This chat has no folder yet, so you cannot read or change files or run commands.',
-      'If the user asks you to build or create something, write each file complete in its own fenced code block with the file’s path as the first word of the info string (for example: ts src/app.ts), then ask where they would like it saved. The app offers to save those files the moment they pick a folder, and from then on this chat can work in it directly.',
+      'If the user asks you to build or create something, open with one line saying what you are building, then write each file complete in its own fenced code block with the file’s path as the first word of the info string (for example: ts src/app.ts), then ask where they would like it saved. The app offers to save those files the moment they pick a folder, and from then on this chat can work in it directly.',
       'If they need work on an existing project, say plainly that picking a folder gives you hands — the folder button sits beside the message box.',
     ].join(' '),
     context?.files && `Project context and what this folder has learned:\n${context.files}`,

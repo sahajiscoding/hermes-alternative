@@ -372,6 +372,7 @@ test('auto-approve writes files and runs commands without asking', async (t) => 
   assert.match(steps[1].result, /^\$ node -e/)
   // The model is told it may act without asking, so it doesn't waste a turn explaining.
   assert.match(provider.requests.at(-1).body.messages[0].content, /auto-approve/)
+  assert.match(provider.requests.at(-1).body.messages[0].content, /Act first, deliberate second/)
 })
 
 test('a command waits like a change does, and refusing is passed back', async (t) => {
@@ -510,4 +511,20 @@ test('with no folder, the agent builds first and the folder is chosen afterwards
   // Saving still can't escape the folder the user picked.
   assert.throws(() => chat.saveFiles(root, [{ path: '../evil.ts', content: 'x' }]), /outside/)
   assert.throws(() => chat.saveFiles(root, []), /nothing to save/)
+})
+
+test('a running command streams its output instead of going quiet', async () => {
+  const workspace = new Workspace(project())
+  const seen = []
+  const outcome = await runTool(
+    workspace,
+    'run_command',
+    { command: `node -e "console.log('first line'); console.log('second line')"` },
+    undefined,
+    (output) => seen.push(output),
+  )
+  assert.ok(seen.length >= 1, 'the output should arrive while the command runs, not only at the end')
+  assert.match(seen.at(-1), /first line/)
+  assert.match(outcome.result, /second line/)
+  assert.match(outcome.result, /^\$ node -e/)
 })

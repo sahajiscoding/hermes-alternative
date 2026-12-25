@@ -64,7 +64,7 @@ export interface ToolStep {
   input: Record<string, unknown>
   /** How far into `content` the reply had got when the model asked for this. */
   at: number
-  status: 'waiting' | 'done' | 'rejected' | 'failed'
+  status: 'waiting' | 'running' | 'done' | 'rejected' | 'failed'
   /** What was sent back to the model. */
   result?: string
   /** The file this step read or wrote, relative to the chat's folder. */
