@@ -38,6 +38,7 @@ const methods = [
   'setWorkspace',
   'approveStep',
   'undoStep',
+  'saveFiles',
 ]
 
 contextBridge.exposeInMainWorld('hermes', {

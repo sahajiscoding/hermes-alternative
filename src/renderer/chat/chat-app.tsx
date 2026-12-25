@@ -170,6 +170,21 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     [desktop, openId, run],
   )
 
+  // No folder up front? The reply is built first; the folder is chosen now,
+  // files are saved into it, and the chat carries on working there.
+  const onSaveFiles = useCallback(
+    (files: { path: string; content: string }[]) =>
+      void run(
+        (async () => {
+          const chosen = await desktop?.pickFolder()
+          if (!chosen) return
+          await desktop?.saveFiles(chosen, files)
+          if (openId) await desktop?.setWorkspace(openId, chosen)
+        })(),
+      ),
+    [desktop, openId, run],
+  )
+
   if (!app) {
     return problem ? (
       <div className="grid h-dvh place-items-center p-6">
@@ -325,6 +340,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 onRetry={onRetry}
                 onApprove={onApprove}
                 onUndo={onUndo}
+                onSaveFiles={desktop ? onSaveFiles : undefined}
               />
             ) : (
               <div className="flex-1" />

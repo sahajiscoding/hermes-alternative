@@ -65,6 +65,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder 
     setWorkspace: (...args) => chat.setWorkspace(...args),
     approveStep: (...args) => chat.approveStep(...args),
     undoStep: (...args) => chat.undoStep(...args),
+    saveFiles: async (...args) => chat.saveFiles(...args),
   }
 
   // Phones talk plain HTTP on the local network, so they only get what the chat needs.

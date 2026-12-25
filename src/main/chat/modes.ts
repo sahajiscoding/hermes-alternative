@@ -56,6 +56,11 @@ export function systemPrompt(mode: ChatMode, instructions: string, folder?: stri
       'The folder learns. Project context and earlier lessons are included below when there are any. After a tricky task that went well, call save_memory with the lesson in a line or two, and create_skill when the steps are worth repeating — later chats in this folder will find them.',
       'Some models cannot call tools. If yours cannot, say so plainly and answer in text.',
     ].join(' '),
+    !folder && [
+      'This chat has no folder yet, so you cannot read or change files or run commands.',
+      'If the user asks you to build or create something, write each file complete in its own fenced code block with the file’s path as the first word of the info string (for example: ts src/app.ts), then ask where they would like it saved. The app offers to save those files the moment they pick a folder, and from then on this chat can work in it directly.',
+      'If they need work on an existing project, say plainly that picking a folder gives you hands — the folder button sits beside the message box.',
+    ].join(' '),
     context?.files && `Project context and what this folder has learned:\n${context.files}`,
     context?.skills?.length &&
       `Skills this folder has taught you. Read the file when one fits the task:\n${context.skills

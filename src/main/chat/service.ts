@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import type {
   AppEvent,
+  ArtifactFile,
   ChatApi,
   ChatMessage,
   Conversation,
@@ -275,6 +276,26 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   }
 
   /** Puts a file back the way it was before the model changed it. */
+  /**
+   * Saves the files out of a plain reply into a folder the user has just picked.
+   * This is the no-folder path: a chat can build something first and only
+   * choose where it belongs afterwards. Writes go through the same
+   * escape-proof Workspace as the agent's own changes.
+   */
+  saveFiles(folder: string, files: ArtifactFile[]): string[] {
+    if (typeof folder !== 'string' || !folder.trim()) throw new ChatError('Choose a folder to save into first.')
+    if (!Array.isArray(files) || files.length === 0) throw new ChatError('There’s nothing to save.')
+    const workspace = openWorkspace(folder)
+    const saved: string[] = []
+    for (const file of files) {
+      const path = String(file?.path ?? '').trim().replace(/\\/g, '/')
+      if (!path) throw new ChatError('One of the files has no name yet.')
+      if (typeof file.content !== 'string') throw new ChatError(`“${path}” has no contents to save.`)
+      saved.push(workspace.write(path, file.content).path)
+    }
+    return saved
+  }
+
   async undoStep(conversationId: string, stepId: string): Promise<void> {
     const conversation = this.idle(conversationId)
     const step = findStep(conversation, stepId)

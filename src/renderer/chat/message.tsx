@@ -1,9 +1,10 @@
-import { memo, useDeferredValue, useState } from 'react'
-import { Check, Copy, Pencil, RotateCcw } from 'lucide-react'
-import type { ChatMessage } from '../../shared/types'
+import { memo, useDeferredValue, useMemo, useState } from 'react'
+import { Check, Copy, FolderDown, Pencil, RotateCcw } from 'lucide-react'
+import { extractArtifacts } from '../../shared/artifacts'
+import type { ArtifactFile, ChatMessage } from '../../shared/types'
 import { useCopy } from '../lib/copy'
 import { cn } from '../lib/utils'
-import { Button, IconButton, Problem } from '../ui'
+import { Button, IconButton, Modal, Problem, fieldClass } from '../ui'
 import { Markdown } from './markdown'
 import { Thinking, ToolSteps } from './tool-steps'
 import { Wing } from './wing'
@@ -92,6 +93,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   onRetry,
   onApprove,
   onUndo,
+  onSaveFiles,
 }: {
   message: ChatMessage
   model: string
@@ -103,11 +105,17 @@ export const AssistantMessage = memo(function AssistantMessage({
   onRetry?: () => void
   onApprove?: (stepId: string, approve: boolean) => void
   onUndo?: (stepId: string) => void
+  /** Ask where this reply’s files should live, then save them there. Absent on phones. */
+  onSaveFiles?: (files: ArtifactFile[]) => void
 }) {
   // Lets typing and scrolling win over re-rendering a long reply on every chunk.
   const text = useDeferredValue(message.content)
   const thinking = useDeferredValue(message.thinking ?? '')
   const steps = message.steps ?? []
+  const artifacts = useMemo(() => extractArtifacts(message.content), [message.content])
+  const [saving, setSaving] = useState(false)
+  const [names, setNames] = useState<string[]>([])
+  const canSave = !streaming && !!onSaveFiles && artifacts.length > 0 && !message.error
   const thinkingNow = streaming && !!thinking && !text
   return (
     <div className="group">
@@ -125,8 +133,21 @@ export const AssistantMessage = memo(function AssistantMessage({
         <p className="mt-3 text-sm text-muted">This reply reached the model’s length limit. Ask it to continue for the rest.</p>
       )}
       {!streaming && (
-        <div className={cn('mt-1.5 -ml-2 flex', !last && revealed)}>
+        <div className={cn('mt-1.5 -ml-2 flex items-center gap-1', !last && revealed)}>
           {message.content && <CopyButton text={message.content} />}
+          {canSave && (
+            <Button
+              className="h-8 gap-1.5"
+              title="Choose a folder and save this reply’s files there"
+              onClick={() => {
+                setNames(artifacts.map((file) => file.path))
+                setSaving(true)
+              }}
+            >
+              <FolderDown className="size-4" />
+              {artifacts.length === 1 ? 'Save this file…' : `Save ${artifacts.length} files…`}
+            </Button>
+          )}
           {onRetry && (
             <IconButton label="Try again" onClick={onRetry}>
               <RotateCcw />
@@ -134,6 +155,40 @@ export const AssistantMessage = memo(function AssistantMessage({
           )}
         </div>
       )}
+      <Modal
+        title="Where should this go?"
+        description="Choose a folder next and these files are saved there. Rename them first if you like — folders in a name are made for you. Afterwards this chat can work in that folder directly."
+        open={saving}
+        onClose={() => setSaving(false)}
+        className="max-w-lg"
+      >
+        <div className="mt-4 space-y-2">
+          {artifacts.map((file, index) => (
+            <div key={index} className="flex items-center gap-2">
+              <input
+                aria-label={`Name for file ${index + 1}`}
+                value={names[index] ?? ''}
+                onChange={(event) => setNames(names.map((name, at) => (at === index ? event.target.value : name)))}
+                className={cn(fieldClass, 'min-w-0 flex-1 font-mono text-sm')}
+              />
+              <span className="shrink-0 text-xs text-muted">{file.content.length} chars</span>
+            </div>
+          ))}
+        </div>
+        <div className="mt-5 flex justify-end gap-2">
+          <Button onClick={() => setSaving(false)}>Cancel</Button>
+          <Button
+            kind="primary"
+            disabled={names.length !== artifacts.length || names.some((name) => !name.trim())}
+            onClick={() => {
+              setSaving(false)
+              onSaveFiles?.(artifacts.map((file, index) => ({ ...file, path: names[index].trim() })))
+            }}
+          >
+            Choose folder & save
+          </Button>
+        </div>
+      </Modal>
     </div>
   )
 })

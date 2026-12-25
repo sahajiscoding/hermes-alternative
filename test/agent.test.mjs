@@ -6,6 +6,7 @@ import { runTool, TOOLS } from '../dist-electron/main/agent/tools.js'
 import { Workspace } from '../dist-electron/main/agent/workspace.js'
 import { ChatError } from '../dist-electron/main/chat/providers.js'
 import { toWire } from '../dist-electron/main/chat/service.js'
+import { extractArtifacts } from '../dist-electron/shared/artifacts.js'
 import { GOOD_KEY, OPENAI, chatSetup, tempDir } from './helpers.mjs'
 
 const connect = (chat, id = 'openai') => chat.saveCredentials(id, { key: GOOD_KEY })
@@ -448,4 +449,65 @@ test('the folder learns: memory and skills carry into the next chat', async (t) 
   assert.match(system, /never make/)
   assert.match(system, /cut-a-release/)
   assert.match(system, /When shipping a new version/)
+})
+
+test('files are pulled out of a reply by path, heading, or a made-up name', () => {
+  const files = extractArtifacts(
+    [
+      'Here you go — where should I save it?',
+      '',
+      '```ts src/app.ts',
+      'export const x = 1',
+      '```',
+      '',
+      '## src/util.ts',
+      '',
+      '```typescript',
+      'export const y = 2',
+      '```',
+      '',
+      '```python',
+      'print(3)',
+      '```',
+      '',
+      'Inline `code` is not a file, and neither is an empty block:',
+      '',
+      '```',
+      '```',
+    ].join('\n'),
+  )
+  assert.deepEqual(files.map((file) => file.path), ['src/app.ts', 'src/util.ts', 'file-1.py'])
+  assert.equal(files[0].content, 'export const x = 1\n')
+  assert.deepEqual(extractArtifacts('Nothing fenced here.'), [])
+  assert.deepEqual(extractArtifacts('```json data\\config.json\n{}\n```').map((file) => file.path), ['data/config.json'])
+})
+
+test('with no folder, the agent builds first and the folder is chosen afterwards', async (t) => {
+  const root = tempDir()
+  const { chat, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  provider.script = {
+    chunks: [
+      'Here’s your helper.\n\n```ts src/app.ts\nexport const answer = 42\n```\n\nWhere would you like it saved?',
+    ],
+  }
+
+  const id = await chat.send({ text: 'Write me a helper', model: OPENAI, mode: 'standard' })
+  const conversation = await finished(id)
+  assert.equal(conversation.workspace, null)
+  assert.equal(conversation.messages[1].steps, undefined)
+
+  // Told up front: no hands yet, but say where you'd like it saved.
+  const system = provider.requests.at(-1).body.messages[0].content
+  assert.match(system, /no folder yet/)
+  assert.match(system, /ask where they would like it saved/)
+
+  // The user picks a folder now; the reply's files land there.
+  const files = extractArtifacts(conversation.messages[1].content)
+  assert.deepEqual(chat.saveFiles(root, files), ['src/app.ts'])
+  assert.equal(fs.readFileSync(path.join(root, 'src', 'app.ts'), 'utf8'), 'export const answer = 42\n')
+
+  // Saving still can't escape the folder the user picked.
+  assert.throws(() => chat.saveFiles(root, [{ path: '../evil.ts', content: 'x' }]), /outside/)
+  assert.throws(() => chat.saveFiles(root, []), /nothing to save/)
 })
