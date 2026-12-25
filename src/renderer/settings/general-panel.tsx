@@ -38,6 +38,31 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
       </div>
 
       <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="auto-approve">
+          Coding permissions
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          In a chat with a folder, Hermes can write files and run commands — build, test, even install packages. By
+          default it shows you each one and waits. Turn this on and it simply gets on with it, like Claude Code’s
+          answer to asking every single time.
+        </p>
+        <label className="mt-3 flex max-w-md cursor-pointer items-start gap-3 text-sm">
+          <input
+            type="checkbox"
+            checked={settings.autoApprove}
+            onChange={(event) => void call(() => desktop.updateSettings({ autoApprove: event.target.checked }))}
+            className="mt-0.5 size-4 shrink-0 accent-blue"
+          />
+          <span>
+            Auto-approve changes and commands
+            <span className="mt-0.5 block text-xs text-muted">
+              Commands run on this PC as you, starting in the chat’s folder. Only turn this on for folders and models you trust.
+            </span>
+          </span>
+        </label>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
         <p className="font-medium" id="theme">
           Theme
         </p>

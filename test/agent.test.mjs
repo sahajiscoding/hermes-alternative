@@ -81,12 +81,12 @@ test('reads, lists and searches inside the folder, and skips what nobody wants',
   assert.deepEqual(workspace.search('def add'), ['src/util.py:1: def add(a, b):'])
   assert.deepEqual(workspace.search('nothing here'), [])
 
-  const outcome = runTool(workspace, 'list_files', {})
+  const outcome = await runTool(workspace, 'list_files', {})
   assert.match(outcome.result, /main\.py \(15 B\)\nsrc\/\nsrc\/util\.py/)
-  assert.match(runTool(workspace, 'read_file', { path: 'main.py' }).result, /hello/)
-  assert.match(runTool(workspace, 'search_files', { query: 'add' }).result, /util\.py/)
-  assert.throws(() => runTool(workspace, 'write_file', { path: 'main.py' }), /needs the whole new contents/)
-  assert.throws(() => runTool(workspace, 'read_file', {}), /needs “path”/)
+  assert.match((await runTool(workspace, 'read_file', { path: 'main.py' })).result, /hello/)
+  assert.match((await runTool(workspace, 'search_files', { query: 'add' })).result, /util\.py/)
+  await assert.rejects(() => runTool(workspace, 'write_file', { path: 'main.py' }), /needs the whole new contents/)
+  await assert.rejects(() => runTool(workspace, 'read_file', {}), /needs “path”/)
 })
 
 test('the model can only reach inside the folder it was given', async (t) => {
@@ -195,7 +195,18 @@ test('a phone can chat, but is never offered tools or shown the folder', async (
 })
 
 test('every tool offered to a model has a clear shape', () => {
-  assert.deepEqual(TOOLS.map(({ name }) => name), ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file'])
+  assert.deepEqual(TOOLS.map(({ name }) => name), [
+    'list_files',
+    'glob_files',
+    'read_file',
+    'search_files',
+    'update_todos',
+    'run_command',
+    'write_file',
+    'edit_file',
+    'save_memory',
+    'create_skill',
+  ])
   for (const tool of TOOLS) {
     assert.ok(tool.description.length > 20, `${tool.name} needs a description`)
     assert.equal(tool.parameters.type, 'object')
@@ -265,7 +276,7 @@ test('tools go back to Anthropic in the shape it expects', async (t) => {
   const request = provider.requests.at(-1).body
   assert.deepEqual(
     request.tools.map(({ name }) => name),
-    ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file'],
+    TOOLS.map(({ name }) => name),
   )
   // Strictly alternating roles: the result of a call goes back as the next user turn.
   const messages = request.messages
@@ -304,4 +315,137 @@ test('stopping while a change waits counts as a refusal', async (t) => {
   assert.equal(conversation.messages[1].steps[0].status, 'rejected')
   assert.equal(fs.existsSync(path.join(root, 'new.txt')), false)
   assert.equal(chat.busy, false)
+})
+
+test('glob finds files by pattern, and todos keep a plan', async () => {
+  const root = project()
+  const workspace = new Workspace(root)
+
+  assert.deepEqual(workspace.glob('**/*.py'), ['main.py', 'src/util.py'])
+  assert.deepEqual(workspace.glob('src/*.py'), ['src/util.py'])
+  assert.deepEqual(workspace.glob('*.py'), ['main.py'])
+  assert.deepEqual(workspace.glob('**/*.rb'), [])
+  assert.throws(() => workspace.glob(''), ChatError)
+
+  const outcome = await runTool(workspace, 'update_todos', {
+    todos: [
+      { content: 'Read the code', status: 'done' },
+      { content: 'Fix it', status: 'in_progress' },
+      { content: 'Ship it', status: 'pending' },
+    ],
+  })
+  assert.match(outcome.result, /\[done\] Read the code/)
+  assert.match(outcome.result, /\[in progress\] Fix it/)
+  await assert.rejects(() => runTool(workspace, 'update_todos', { todos: [] }), /needs a list/)
+})
+
+test('auto-approve writes files and runs commands without asking', async (t) => {
+  const root = project()
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  store.saveSettings({ autoApprove: true })
+  provider.scripts = [
+    {
+      chunks: ['Setting it up.'],
+      toolCalls: [
+        { name: 'write_file', arguments: JSON.stringify({ path: 'made-by-agent.txt', content: 'fresh\n' }) },
+        {
+          name: 'run_command',
+          arguments: JSON.stringify({
+            command: `node -e "require('fs').writeFileSync('ran.txt','yes')"`,
+          }),
+        },
+      ],
+    },
+    { chunks: ['All done.'] },
+  ]
+
+  const id = await chat.send({ text: 'Set things up', model: OPENAI, mode: 'standard', workspace: root })
+  const conversation = await finished(id)
+  const steps = conversation.messages[1].steps
+
+  assert.equal(fs.readFileSync(path.join(root, 'made-by-agent.txt'), 'utf8'), 'fresh\n')
+  assert.equal(fs.readFileSync(path.join(root, 'ran.txt'), 'utf8'), 'yes')
+  assert.deepEqual(steps.map((step) => step.status), ['done', 'done'])
+  assert.deepEqual(steps.map((step) => step.auto), [true, true])
+  assert.match(steps[1].result, /^\$ node -e/)
+  // The model is told it may act without asking, so it doesn't waste a turn explaining.
+  assert.match(provider.requests.at(-1).body.messages[0].content, /auto-approve/)
+})
+
+test('a command waits like a change does, and refusing is passed back', async (t) => {
+  const root = project()
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const command = `node -e "require('fs').writeFileSync('ran.txt','yes')"`
+
+  provider.scripts = [
+    { chunks: ['Running it.'], toolCalls: [{ name: 'run_command', arguments: JSON.stringify({ command }) }] },
+    { chunks: ['Fine, I won’t.'] },
+  ]
+  const id = await chat.send({ text: 'Run it', model: OPENAI, mode: 'standard', workspace: root })
+  const waiting = await stepAt(store, id, 'waiting', 'run_command')
+  assert.equal(fs.existsSync(path.join(root, 'ran.txt')), false)
+  await chat.approveStep(id, waiting.id, false)
+  await finished(id)
+  assert.equal(fs.existsSync(path.join(root, 'ran.txt')), false)
+  const round = provider.requests.at(-1).body.messages
+  assert.match(round.at(-1).content, /did not allow this command/)
+
+  // And allowed, it really runs in the folder.
+  provider.scripts = [
+    { chunks: ['Running it.'], toolCalls: [{ name: 'run_command', arguments: JSON.stringify({ command }) }] },
+    { chunks: ['Ran.'] },
+  ]
+  const id2 = await chat.send({ text: 'Run it now', model: OPENAI, mode: 'standard', workspace: root })
+  const waiting2 = await stepAt(store, id2, 'waiting', 'run_command')
+  await chat.approveStep(id2, waiting2.id, true)
+  const conversation = await finished(id2)
+  assert.equal(fs.readFileSync(path.join(root, 'ran.txt'), 'utf8'), 'yes')
+  assert.equal(conversation.messages[1].steps[0].status, 'done')
+  assert.match(conversation.messages[1].steps[0].result, /exit code|^\$ node/)
+})
+
+test('the folder learns: memory and skills carry into the next chat', async (t) => {
+  const root = project()
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), 'Run the tests with npm test.\n')
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  store.saveSettings({ autoApprove: true })
+
+  provider.scripts = [
+    {
+      chunks: ['Noted for next time.'],
+      toolCalls: [
+        { name: 'save_memory', arguments: JSON.stringify({ note: 'Tests here run with npm test, never make.' }) },
+        {
+          name: 'create_skill',
+          arguments: JSON.stringify({
+            name: 'Cut a release',
+            description: 'When shipping a new version.',
+            instructions: '1. Bump the version.\n2. Run npm test.\n3. Tag it.',
+          }),
+        },
+      ],
+    },
+    { chunks: ['Saved.'] },
+  ]
+  const id = await chat.send({ text: 'Remember this', model: OPENAI, mode: 'standard', workspace: root })
+  await finished(id)
+
+  const memory = fs.readFileSync(path.join(root, '.hermes', 'memory.md'), 'utf8')
+  assert.match(memory, /Tests here run with npm test/)
+  const skill = fs.readFileSync(path.join(root, '.hermes', 'skills', 'cut-a-release', 'SKILL.md'), 'utf8')
+  assert.match(skill, /^---\nname: cut-a-release/)
+  assert.match(skill, /Bump the version/)
+
+  // A brand new chat in the same folder starts out knowing both, plus the project rules.
+  provider.script = { chunks: ['On it.'] }
+  const id2 = await chat.send({ text: 'Ship something', model: OPENAI, mode: 'standard', workspace: root })
+  await finished(id2)
+  const system = provider.requests.at(-1).body.messages[0].content
+  assert.match(system, /Run the tests with npm test/)
+  assert.match(system, /never make/)
+  assert.match(system, /cut-a-release/)
+  assert.match(system, /When shipping a new version/)
 })

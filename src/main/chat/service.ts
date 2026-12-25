@@ -13,7 +13,7 @@ import type {
   ToolStep,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
-import { CHANGES_FILES, TOOLS, runTool } from '../agent/tools.js'
+import { CHANGES_FILES, PERMISSION_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
 import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
 import {
@@ -376,7 +376,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
           {
             model: model.id,
             maxOutput: this.cache.get(model.provider)?.models.find((entry) => entry.id === model.id)?.maxOutput,
-            system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name),
+            system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name, agentContextOf(workspace, this.store.settings.autoApprove)),
             messages: toWire([...history, answer]),
             tools: offerTools ? TOOLS : undefined,
             signal: controller.signal,
@@ -469,13 +469,20 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
     try {
       if (call.error) throw new ChatError(call.error)
-      if (CHANGES_FILES.has(call.name) && !(await this.waitForUser(step, signal))) {
+      // Auto-approve trusts the agent outright; otherwise anything that touches
+      // the PC waits here, and stopping counts as a refusal.
+      const auto = PERMISSION_TOOLS.has(call.name) && this.store.settings.autoApprove
+      if (PERMISSION_TOOLS.has(call.name) && !auto && !(await this.waitForUser(step, signal))) {
         step.status = 'rejected'
-        step.result = 'The user did not allow this change. Ask what they would prefer, or answer without touching the file.'
+        step.result =
+          call.name === 'run_command'
+            ? 'The user did not allow this command. Do not run it; ask what they would prefer instead.'
+            : 'The user did not allow this change. Ask what they would prefer, or answer without touching the file.'
         this.announce(conversation)
         return
       }
-      const outcome = runTool(workspace, call.name, call.input)
+      if (auto) step.auto = true
+      const outcome = await runTool(workspace, call.name, call.input, signal)
       step.status = 'done'
       step.result = outcome.result
       if (outcome.path !== undefined) step.path = outcome.path
@@ -494,7 +501,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
    * with a message that says why.
    */
   private lookBefore(workspace: Workspace, step: ToolStep, call: ToolCall): void {
-    const target = typeof call.input.path === 'string' ? call.input.path.trim() : ''
+    const target = targetPath(call.name, call.input) ?? ''
     if (!target) return
     try {
       const current = workspace.readExisting(target)
@@ -610,6 +617,13 @@ export function toWire(messages: ChatMessage[]): WireMessage[] {
 function refusesTools(error: unknown): boolean {
   if (!(error instanceof ChatError)) return false
   return /refused the request \((?:400|404|422)\)|\btools?\b|\bfunction.?call/i.test(error.message)
+}
+
+
+/** What a folder chat knows before it starts: its rules, its memory, its skills. */
+function agentContextOf(workspace: Workspace | null, autoApprove: boolean) {
+  if (!workspace) return undefined
+  return { files: workspace.contextFiles() || undefined, skills: workspace.skillsIndex(), autoApprove }
 }
 
 function messageOf(error: unknown): string {

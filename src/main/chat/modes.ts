@@ -1,3 +1,4 @@
+import { skillSlug } from '../agent/workspace.js'
 import type { ChatMode } from '../../shared/types.js'
 
 const DIRECTIVES: Record<ChatMode, string> = {
@@ -30,19 +31,40 @@ Give the synthesised answer first. Then add a short table with one row per persp
 Say plainly when something holds up. Don't invent findings to fill a list.`,
 }
 
-export function systemPrompt(mode: ChatMode, instructions: string, folder?: string): string {
+/** What a folder chat should know before it starts: project rules, memory, skills, permissions. */
+export interface AgentContext {
+  /** AGENTS.md / HERMES.md / CLAUDE.md / learned memory, already gathered and capped. */
+  files?: string
+  /** Skills this folder taught earlier sessions, with the path to read one. */
+  skills?: { name: string; description: string }[]
+  /** File changes and commands run without asking. */
+  autoApprove?: boolean
+}
+
+export function systemPrompt(mode: ChatMode, instructions: string, folder?: string, context?: AgentContext): string {
   return [
     'You are Hermes, an assistant in a desktop chat app. Format replies in Markdown and put code in fenced blocks with a language tag.',
     folder && [
-      `This chat has a folder on the user's PC: “${folder}”. You can work in it with the tools provided.`,
-      'Paths are relative to that folder and there is no way out of it.',
-      'Read a file before you change it, keep changes small and exact, and look around with list_files and search_files before guessing at the shape of a project.',
-      'The user sees every change and decides whether it happens, so say in a line what you are about to do.',
+      `This chat has a folder on the user's PC: “${folder}”. You are a coding agent working in it, in the manner of Claude Code.`,
+      'File paths are relative to that folder and the file tools cannot leave it. Commands start in that folder, on the user’s own PC, with the user’s own permissions.',
+      'Look around before guessing: list_files and glob_files to find things, read_file to read them, search_files to find text. For anything with several steps, call update_todos first and keep it current.',
+      'Read a file before you change it, and keep changes small and exact with edit_file where you can.',
+      'You can run commands with run_command — tests, builds, git, and installs such as “npm install”. One command per call, with a short timeout for quick ones.',
+      context?.autoApprove
+        ? 'The user has turned on auto-approve: file changes and commands run immediately, without asking. Work steadily, but never run anything destructive, and never reach for credentials or keys.'
+        : 'The user sees every file change and command before it happens and decides. Say in a line what you are about to do, then ask for the tool.',
+      'The folder learns. Project context and earlier lessons are included below when there are any. After a tricky task that went well, call save_memory with the lesson in a line or two, and create_skill when the steps are worth repeating — later chats in this folder will find them.',
       'Some models cannot call tools. If yours cannot, say so plainly and answer in text.',
     ].join(' '),
+    context?.files && `Project context and what this folder has learned:\n${context.files}`,
+    context?.skills?.length &&
+      `Skills this folder has taught you. Read the file when one fits the task:\n${context.skills
+        .map((skill) => `- ${skill.name}: ${skill.description} (.hermes/skills/${skillSlug(skill.name)}/SKILL.md)`)
+        .join('\n')}`,
     DIRECTIVES[mode],
     instructions.trim() && `The user's standing instructions:\n${instructions.trim()}`,
   ]
     .filter(Boolean)
     .join('\n\n')
 }
+

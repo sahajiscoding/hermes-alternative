@@ -12,6 +12,7 @@ const DEFAULT_SETTINGS: Settings = {
   phoneAccess: false,
   showThinking: true,
   workspace: null,
+  autoApprove: false,
 }
 
 /** Conversations (one file each) and settings, kept on this PC. */
