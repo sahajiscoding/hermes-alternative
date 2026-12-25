@@ -70,9 +70,12 @@ test('nothing useful is reachable without pairing', async (t) => {
   const { base } = await setup(t)
   assert.equal((await fetch(`${base}/mobile`)).status, 200)
   assert.equal((await fetch(`${base}/assets/app.js`)).status, 200)
-  for (const url of ['/api/v1/network', '/api/v1/health', '/api/v1/devices', '/package.json']) {
+  for (const url of ['/api/v1/network', '/api/v1/devices', '/package.json']) {
     assert.equal((await fetch(base + url)).status, 404, url)
   }
+  // The Wi-Fi API exists, but says nothing useful without a paired token.
+  assert.equal((await fetch(`${base}/api/v1/health`)).status, 401)
+  assert.equal((await fetch(`${base}/api/v1/conversations`)).status, 401)
   // 1.0.x ran this as a shell command for anyone who asked.
   const command = await fetch(`${base}/api/v1/sessions/x/messages`, {
     method: 'POST',
@@ -116,6 +119,8 @@ test('a paired phone can chat but not manage the PC', async (t) => {
   for (const method of ['saveCredentials', 'updateSettings', 'newPin', 'installUpdate', 'constructor', '__proto__']) {
     assert.match((await client.call(method, 'openai')).error, /isn’t available/, method)
   }
+  // Remote approvals exist as a method, but the PC owner has to allow them first.
+  assert.match((await client.call('approveStep', id, 'some-step', true)).error, /Remote approvals are off/)
 })
 
 test('each PIN works once and guessing locks pairing', async (t) => {
@@ -156,4 +161,63 @@ test('uses another port when the first is taken', async (t) => {
   await second.start()
   assert.equal(second.state().running, true)
   assert.notEqual(second.state().port, phone.state().port)
+})
+
+test('the Wi-Fi API chats, and answers waiting prompts only when allowed', async (t) => {
+  const { base, pair, phone, chat, store, provider, finished } = await setup(t)
+  await chat.saveCredentials('openai', { key: GOOD_KEY })
+  const { token } = await pair(phone.state().pin)
+  const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json', connection: 'close' }
+
+  const health = await (await fetch(`${base}/api/v1/health`, { headers: auth })).json()
+  assert.deepEqual({ ok: health.ok, service: health.service }, { ok: true, service: 'hermes-alternative' })
+
+  const created = await fetch(`${base}/api/v1/conversations`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ text: 'Hi via the API', model: OPENAI, mode: 'standard' }),
+  })
+  assert.equal(created.status, 201)
+  const { conversationId } = await created.json()
+  const conversation = await finished(conversationId)
+  assert.equal(conversation.messages[1].content, 'Hello there')
+  assert.equal(conversation.workspace, null)
+
+  const listed = await (await fetch(`${base}/api/v1/conversations`, { headers: auth })).json()
+  assert.ok(listed.some((entry) => entry.id === conversationId))
+
+  // Approvals stay refused until the PC owner turns them on.
+  const refused = await fetch(`${base}/api/v1/conversations/${conversationId}/approvals/a-step`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ approve: true }),
+  })
+  assert.equal(refused.status, 400)
+  assert.match((await refused.json()).error, /Remote approvals are off/)
+
+  store.saveSettings({ phoneApprovals: true })
+  const root = tempDir()
+  provider.scripts = [
+    {
+      chunks: ['Writing it.'],
+      toolCalls: [{ name: 'write_file', arguments: JSON.stringify({ path: 'from-phone.txt', content: 'approved remotely\n' }) }],
+    },
+    { chunks: ['Done.'] },
+  ]
+  const id = await chat.send({ text: 'Make a file', model: OPENAI, mode: 'standard', workspace: root })
+  let waiting
+  for (let tries = 0; tries < 400 && !waiting; tries++) {
+    waiting = store.get(id)?.messages.at(-1)?.steps?.find((step) => step.status === 'waiting')
+    if (!waiting) await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  assert.ok(waiting, 'the change should be waiting')
+
+  const approved = await fetch(`${base}/api/v1/conversations/${id}/approvals/${waiting.id}`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ approve: true }),
+  })
+  assert.equal(approved.status, 200)
+  await finished(id)
+  assert.equal(fs.readFileSync(path.join(root, 'from-phone.txt'), 'utf8'), 'approved remotely\n')
 })

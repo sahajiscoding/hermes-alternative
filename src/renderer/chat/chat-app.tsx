@@ -162,8 +162,9 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     [desktop, openId, run],
   )
   const onApprove = useCallback(
-    (stepId: string, approve: boolean) => void run(desktop!.approveStep(openId!, stepId, approve)),
-    [desktop, openId, run],
+    // Through the client, so a paired phone can answer too when the PC allows it.
+    (stepId: string, approve: boolean) => void run(client.approveStep(openId!, stepId, approve)),
+    [client, openId, run],
   )
   const onUndo = useCallback(
     (stepId: string) => void run(desktop!.undoStep(openId!, stepId)),
@@ -335,11 +336,11 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 conversation={conversation}
                 providers={app.providers}
                 showThinking={app.settings.showThinking}
-                canApprove={!!desktop}
+                canApprove={!!desktop || app.settings.phoneApprovals}
                 onEdit={onEdit}
                 onRetry={onRetry}
                 onApprove={onApprove}
-                onUndo={onUndo}
+                onUndo={desktop ? onUndo : undefined}
                 onSaveFiles={desktop ? onSaveFiles : undefined}
               />
             ) : (

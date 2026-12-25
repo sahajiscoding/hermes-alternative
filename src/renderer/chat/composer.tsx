@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { ArrowUp, Check, ChevronDown, Square } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Mic, Square } from 'lucide-react'
 import type { ChatMode } from '../../shared/types'
 import { MODES, modeInfo } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -42,6 +42,8 @@ export function Composer({
 }: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
+  const [listening, setListening] = useState(false)
+  const recognition = useRef<SpeechRecognitionLike | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
 
   useLayoutEffect(() => {
@@ -53,6 +55,42 @@ export function Composer({
   const change = (value: string) => {
     setText(value)
     onDraft(value)
+  }
+
+  // Talk instead of type where the browser can hear you (Sesori-style dictation).
+  // The words land in the draft, so they can be fixed up before sending.
+  useEffect(() => () => recognition.current?.abort(), [])
+  const dictate = () => {
+    if (recognition.current) {
+      recognition.current.stop()
+      return
+    }
+    const Ctor = SpeechCtor
+    if (!Ctor) return
+    const rec = new Ctor()
+    const startText = text
+    rec.continuous = true
+    rec.interimResults = true
+    rec.lang = navigator.language || 'en-US'
+    rec.onresult = (event) => {
+      let spoken = ''
+      for (let i = 0; i < event.results.length; i++) spoken += event.results[i][0]?.transcript ?? ''
+      spoken = spoken.trim()
+      if (spoken) change(startText ? `${startText} ${spoken}` : spoken)
+    }
+    const stop = () => {
+      recognition.current = null
+      setListening(false)
+    }
+    rec.onerror = stop
+    rec.onend = stop
+    recognition.current = rec
+    setListening(true)
+    try {
+      rec.start()
+    } catch {
+      stop()
+    }
   }
 
   const ready = Boolean(text.trim()) && !busy && !blocked && !sending
@@ -105,6 +143,23 @@ export function Composer({
         {!envelope && <ModePicker mode={mode} onMode={onMode} />}
         {workspacePicker}
         <div className="ml-auto flex shrink-0 items-center gap-3">
+          {SpeechCtor && (
+            <button
+              type="button"
+              onClick={dictate}
+              disabled={busy}
+              aria-label={listening ? 'Stop dictation' : 'Dictate a message'}
+              title={listening ? 'Stop dictation' : 'Dictate'}
+              className={cn(
+                'grid size-9 place-items-center rounded-full border pointer-coarse:size-10',
+                listening
+                  ? 'animate-pulse border-red/50 text-red'
+                  : 'border-line text-muted transition-colors hover:text-ink',
+              )}
+            >
+              <Mic className="size-4.5" />
+            </button>
+          )}
           {busy ? (
             <button
               type="button"
@@ -157,3 +212,24 @@ function ModePicker({ mode, onMode }: { mode: ChatMode; onMode: (mode: ChatMode)
     </DropdownMenu.Root>
   )
 }
+
+interface SpeechRecognitionLike {
+  continuous: boolean
+  interimResults: boolean
+  lang: string
+  onresult: ((event: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
+  onerror: (() => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+  abort: () => void
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike
+
+const SpeechCtor: SpeechRecognitionCtor | undefined =
+  typeof window === 'undefined'
+    ? undefined
+    : ((window as unknown as { SpeechRecognition?: SpeechRecognitionCtor; webkitSpeechRecognition?: SpeechRecognitionCtor })
+        .SpeechRecognition ??
+      (window as unknown as { webkitSpeechRecognition?: SpeechRecognitionCtor }).webkitSpeechRecognition)

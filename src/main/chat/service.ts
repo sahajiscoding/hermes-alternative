@@ -48,6 +48,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   private readonly cache = new Map<ProviderId, ProviderCache>()
   /** Changes waiting for the user to say yes or no, by step id. */
   private readonly approvals = new Map<string, (allowed: boolean) => void>()
+  /** Set by the app shell: ping the user when a step starts waiting, and when a reply lands. */
+  onNeedsYou?: (kind: 'approval' | 'finished', conversation: Conversation) => void
 
   constructor(
     private readonly store: ChatStore,
@@ -466,6 +468,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         conversation.updatedAt = Date.now()
         if (this.store.get(conversation.id)) this.changed(conversation)
         else this.emit({ type: 'conversations', conversations: this.store.summaries() })
+        if (!answer.error && !controller.signal.aborted) this.onNeedsYou?.('finished', conversation)
       })
   }
 
@@ -493,7 +496,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       // Auto-approve trusts the agent outright; otherwise anything that touches
       // the PC waits here, and stopping counts as a refusal.
       const auto = PERMISSION_TOOLS.has(call.name) && this.store.settings.autoApprove
-      if (PERMISSION_TOOLS.has(call.name) && !auto && !(await this.waitForUser(step, signal))) {
+      if (PERMISSION_TOOLS.has(call.name) && !auto && !(await this.waitForUser(step, conversation, signal))) {
         step.status = 'rejected'
         step.result =
           call.name === 'run_command'
@@ -547,7 +550,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   }
 
   /** Resolves once the user has allowed or refused a change. Stopping counts as a refusal. */
-  private waitForUser(step: ToolStep, signal: AbortSignal): Promise<boolean> {
+  private waitForUser(step: ToolStep, conversation: Conversation, signal: AbortSignal): Promise<boolean> {
     // A listener added to a signal that has already fired would never be called.
     if (signal.aborted) return Promise.resolve(false)
     return new Promise<boolean>((resolve) => {
@@ -559,6 +562,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       const onAbort = () => done(false)
       signal.addEventListener('abort', onAbort, { once: true })
       this.approvals.set(step.id, done)
+      this.onNeedsYou?.('approval', conversation)
     })
   }
 

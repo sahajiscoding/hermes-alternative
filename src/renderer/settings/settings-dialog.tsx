@@ -35,7 +35,7 @@ export function SettingsDialog({ desktop, app, section, onSection, connecting, o
   const panels: Record<Section, ReactNode> = {
     models: <ModelsPanel desktop={desktop} providers={app.providers} connecting={connecting} onConnected={onConnected} />,
     general: <GeneralPanel desktop={desktop} settings={app.settings} chats={app.conversations.length} />,
-    phone: <PhonePanel desktop={desktop} phone={app.phone} enabled={app.settings.phoneAccess} />,
+    phone: <PhonePanel desktop={desktop} phone={app.phone} enabled={app.settings.phoneAccess} approvals={app.settings.phoneApprovals} />,
     updates: <UpdatesPanel desktop={desktop} update={app.update} automatic={app.settings.autoCheckUpdates} />,
   }
   return (

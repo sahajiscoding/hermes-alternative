@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, powerSaveBlocker, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, Notification, powerSaveBlocker, safeStorage, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import electronUpdater from 'electron-updater'
@@ -40,6 +40,23 @@ function start(): void {
   }
 
   const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch)
+  // Ping the user the moment a step waits for them, or a reply lands, while they're looking elsewhere.
+  chat.onNeedsYou = (kind, conversation) => {
+    if (mainWindow && mainWindow.isFocused() && !mainWindow.isMinimized()) return
+    try {
+      const notice = new Notification({
+        title: kind === 'approval' ? 'Hermes needs your approval' : 'Hermes finished a reply',
+        body: conversation.title || 'Hermes',
+      })
+      notice.on('click', () => {
+        mainWindow?.show()
+        mainWindow?.focus()
+      })
+      notice.show()
+    } catch {
+      // Notifications are a courtesy; never let one break a reply.
+    }
+  }
   const updater = new Updater(app.getVersion(), createInstaller(), (update) => emit({ type: 'update', update }), systemFetch)
   const phone = new PhoneServer({
     dataDir,

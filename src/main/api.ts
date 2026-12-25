@@ -48,6 +48,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder 
     renameConversation: (...args) => chat.renameConversation(...args),
     setPinned: (...args) => chat.setPinned(...args),
     deleteConversation: (id) => chat.deleteConversation(id),
+    approveStep: (...args) => chat.approveStep(...args),
   }
 
   const desktopApi: DesktopApi = {
@@ -80,6 +81,11 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder 
     send: (input) => chat.send(input, 'phone'),
     editMessage: (...args) => chat.editMessage(...args, 'phone'),
     regenerate: (...args) => chat.regenerate(...args, 'phone'),
+    // A paired phone may answer a waiting prompt only when the PC owner said so.
+    approveStep: (...args) =>
+      store.settings.phoneApprovals
+        ? chat.approveStep(...args)
+        : Promise.reject(new Error('Remote approvals are off. Turn on “Let paired phones approve changes” under Settings → Phone on the PC.')),
   }
 
   const run = (api: object, allowed: readonly string[], method: string, args: unknown[]): Promise<unknown> => {

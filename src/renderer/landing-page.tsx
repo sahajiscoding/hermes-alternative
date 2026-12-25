@@ -43,7 +43,7 @@ const FACTS = [
   ['Four ways to answer', 'Standard replies, design rules against generic pages, a six-angle review, or a mode that tries to break your work.'],
   ['It can work on your code', 'Give a chat a folder and the model reads it, proposes changes you approve one at a time, and runs commands — builds, tests, installs. Every change can be undone. No folder picked? It builds first and asks where to save it.'],
   ['It learns your folders', 'Lessons and reusable skills are saved inside the folder, so the next chat starts out knowing what the last one figured out.'],
-  ['Pick it up on your phone', 'Scan a code on the same Wi-Fi and carry on from the sofa. Off until you turn it on.'],
+  ['Pick it up on your phone', 'Scan a code on the same Wi-Fi and carry on from the sofa — including answering the agent’s permission prompts, if you allow it. Off until you turn it on.'],
   ['Updates itself', 'The installed app checks for new versions and installs them when you say so.'],
 ]
 

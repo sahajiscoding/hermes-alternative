@@ -47,6 +47,12 @@ Commands start in the folder you gave it and run as you, with your permissions �
 
 A PIN pairs one phone, then changes. Phones can chat, but can't see keys or change settings. The connection is plain HTTP on your local network, so leave this off on public Wi-Fi.
 
+Two things borrowed from Sesori's phone cockpit belong here too:
+
+- **Answer prompts from your phone.** Turn on **Settings → Phone → Let paired phones approve changes** and a waiting "may I change this file?" or "run this command?" can be answered from the sofa, difference shown first. Off by default — and a phone still can't undo, reach files, or run anything on its own. On the PC itself, Hermes now pings you with a desktop notification the moment a step starts waiting, and when a reply lands.
+- **A Wi-Fi API for scripts and other apps.** The token from pairing also authenticates a small REST API: `GET /api/v1/health`, `GET /api/v1/conversations`, `POST /api/v1/conversations` (or `POST /api/v1/conversations/:id/messages`) to send a message, `POST /api/v1/conversations/:id/stop`, and the approvals endpoint above. Send it as `Authorization: Bearer <token>`. Same reach as a paired phone, nothing more.
+- **Dictate prompts.** Where the browser supports speech recognition (most Android phones), the composer gains a microphone button; the words land in the draft for a quick fix-up before sending.
+
 ## Build it yourself
 
 Needs [Node.js](https://nodejs.org) 22.12 or newer.
