@@ -4,7 +4,7 @@ import path from 'node:path'
 import fastify, { type FastifyInstance } from 'fastify'
 import fastifyStatic from '@fastify/static'
 import fastifyWebsocket, { type WebSocket } from '@fastify/websocket'
-import type { AppEvent, PhoneDevice, PhoneState } from '../../shared/types.js'
+import type { AppEvent, AppState, PhoneDevice, PhoneState } from '../../shared/types.js'
 import { readJson, writeJson } from '../files.js'
 
 const FIRST_PORT = 4152
@@ -137,8 +137,98 @@ export class PhoneServer {
         return reply.status('token' in result ? 200 : 403).send(result)
       })
       routes.get('/api/socket', { websocket: true }, (socket) => this.accept(socket))
+
+      // The bridge-style API: scripts and other apps over Wi-Fi, with the
+      // token pairing already issued. Same reach as a paired phone — chat
+      // and, when the PC allows it, answering waiting prompts. Never keys,
+      // files, or settings.
+      routes.get('/api/v1/health', (request, reply) =>
+        this.guard(request, reply, async () => ({ ok: true, service: 'hermes-alternative', port: this.port })),
+      )
+      routes.get('/api/v1/state', (request, reply) =>
+        this.guard(request, reply, async () => this.options.call('getState', [])),
+      )
+      routes.get('/api/v1/conversations', (request, reply) =>
+        this.guard(request, reply, async () => ((await this.options.call('getState', [])) as AppState).conversations),
+      )
+      routes.get('/api/v1/conversations/:id', (request, reply) =>
+        this.guard(request, reply, async () => {
+          const conversation = await this.options.call('getConversation', [(request.params as { id: string }).id])
+          if (!conversation) throw new ApiError(404, 'No such conversation.')
+          return conversation
+        }),
+      )
+      routes.post('/api/v1/conversations', (request, reply) =>
+        this.guard(request, reply, async () => ({ conversationId: await this.sendMessage(undefined, request.body) }), 201),
+      )
+      routes.post('/api/v1/conversations/:id/messages', (request, reply) =>
+        this.guard(request, reply, async () => ({
+          conversationId: await this.sendMessage((request.params as { id: string }).id, request.body),
+        }), 202),
+      )
+      routes.post('/api/v1/conversations/:id/stop', (request, reply) =>
+        this.guard(request, reply, async () => {
+          await this.options.call('stop', [(request.params as { id: string }).id])
+          return { ok: true }
+        }),
+      )
+      routes.post('/api/v1/conversations/:id/approvals/:stepId', (request, reply) =>
+        this.guard(request, reply, async () => {
+          const { id, stepId } = request.params as { id: string; stepId: string }
+          const approve = (request.body as { approve?: unknown } | null)?.approve
+          if (typeof approve !== 'boolean') throw new ApiError(400, 'Say {"approve": true} or {"approve": false}.')
+          await this.options.call('approveStep', [id, stepId, approve])
+          return { ok: true }
+        }),
+      )
     })
     return app
+  }
+
+  /** The paired device behind a request's token, if it has one. */
+  private deviceFor(request: { headers: Record<string, string | string[] | undefined> }): SavedDevice | undefined {
+    const header = request.headers.authorization ?? request.headers['x-hermes-token']
+    const token = Array.isArray(header) ? header[0] : header?.replace(/^Bearer\s+/i, '')
+    if (!token) return undefined
+    const device = this.devices.find(({ tokenHash }) => tokenHash === hash(token))
+    if (device) {
+      device.lastSeen = Date.now()
+      this.saveDevices()
+    }
+    return device
+  }
+
+  /** Runs `work` for a paired device, or turns an unpaired caller away. */
+  private async guard(
+    request: { headers: Record<string, string | string[] | undefined> },
+    reply: { status: (code: number) => { send: (body: unknown) => unknown } },
+    work: () => Promise<unknown>,
+    okStatus = 200,
+  ) {
+    if (!this.deviceFor(request)) {
+      return reply.status(401).send({ error: 'Pair first: POST /api/pair with the PIN shown on the PC, then send the token as “Authorization: Bearer <token>”.' })
+    }
+    try {
+      return reply.status(okStatus).send(await work())
+    } catch (error) {
+      if (error instanceof ApiError) return reply.status(error.status).send({ error: error.message })
+      return reply.status(400).send({ error: (error as Error).message })
+    }
+  }
+
+  /** Sends one message as the phone surface — chat only, never tools. */
+  private async sendMessage(conversationId: string | undefined, body: unknown): Promise<string> {
+    const input = (body ?? {}) as { text?: unknown; model?: unknown; mode?: unknown }
+    const text = String(input.text ?? '').trim()
+    if (!text) throw new ApiError(400, 'A message needs “text”.')
+    let { model, mode } = input
+    if (!model || !mode) {
+      const state = (await this.options.call('getState', [])) as AppState
+      model ??= state.settings.model
+      mode ??= state.settings.mode
+    }
+    if (!model) throw new ApiError(400, 'No model is chosen on the PC yet. Pass “model” or pick one in Hermes.')
+    return (await this.options.call('send', [{ conversationId, text, model, mode }])) as string
   }
 
   private pair(pin: string, name: string): { token: string } | { error: string } {
@@ -224,4 +314,14 @@ function localAddresses(): string[] {
     .filter((entry) => entry.family === 'IPv4' && !entry.internal && !entry.address.startsWith('169.254.'))
     .sort((a, b) => Number(virtual.test(a.name)) - Number(virtual.test(b.name)))
     .map((entry) => entry.address)
+}
+
+/** An error the Wi-Fi API can answer with its own status code. */
+class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+  }
 }

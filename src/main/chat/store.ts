@@ -10,6 +10,7 @@ const DEFAULT_SETTINGS: Settings = {
   mode: 'standard',
   autoCheckUpdates: true,
   phoneAccess: false,
+  phoneApprovals: false,
   showThinking: true,
   workspace: null,
   autoApprove: false,

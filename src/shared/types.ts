@@ -125,6 +125,11 @@ export interface Settings {
   mode: ChatMode
   autoCheckUpdates: boolean
   phoneAccess: boolean
+  /**
+   * Let a paired phone (or a Wi-Fi API token) answer permission prompts —
+   * approve or refuse a change or command waiting on this PC. Off by default.
+   */
+  phoneApprovals: boolean
   /** Show what a model thought before it answered, when the provider shares it. */
   showThinking: boolean
   /** Folder newly started chats work in. Remembered from the last one picked. */
@@ -217,6 +222,8 @@ export interface ChatApi {
   renameConversation(id: string, title: string): Promise<void>
   setPinned(id: string, pinned: boolean): Promise<void>
   deleteConversation(id: string): Promise<void>
+  /** Lets a change or command that is waiting go ahead, or refuses it. Phones only when the user allows it. */
+  approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void>
 }
 
 /** Calls only the desktop window may make. */
@@ -257,6 +264,7 @@ export const CHAT_METHODS = [
   'renameConversation',
   'setPinned',
   'deleteConversation',
+  'approveStep',
 ] as const satisfies readonly (keyof ChatApi)[]
 
 export const DESKTOP_METHODS = [
@@ -272,7 +280,6 @@ export const DESKTOP_METHODS = [
   'removeDevice',
   'pickFolder',
   'setWorkspace',
-  'approveStep',
   'undoStep',
   'saveFiles',
 ] as const satisfies readonly (keyof DesktopApi)[]

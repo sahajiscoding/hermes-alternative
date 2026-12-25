@@ -5,7 +5,7 @@ import { Button, Problem } from '../ui'
 import { Row, useCall } from './settings-dialog'
 import { Toggle } from './toggle'
 
-export function PhonePanel({ desktop, phone, enabled }: { desktop: DesktopApi; phone: PhoneState; enabled: boolean }) {
+export function PhonePanel({ desktop, phone, enabled, approvals }: { desktop: DesktopApi; phone: PhoneState; enabled: boolean; approvals: boolean }) {
   const { busy, error, call } = useCall()
   return (
     <>
@@ -17,7 +17,37 @@ export function PhonePanel({ desktop, phone, enabled }: { desktop: DesktopApi; p
           onChange={(phoneAccess) => void call(() => desktop.updateSettings({ phoneAccess }))}
         />
       </Row>
+      <Row
+        title="Let paired phones approve changes"
+        detail="Answer a waiting “may I change this file / run this command?” prompt from your phone instead of coming back to the PC. The difference is shown first, as always."
+      >
+        <Toggle
+          label="Let paired phones approve changes"
+          checked={approvals}
+          disabled={busy}
+          onChange={(phoneApprovals) => void call(() => desktop.updateSettings({ phoneApprovals }))}
+        />
+      </Row>
       {(error || phone.error) && <Problem className="mt-4">{error ?? phone.error}</Problem>}
+      {phone.running && (
+        <section className="border-b border-line py-4 text-sm">
+          <h3 className="font-medium">Wi-Fi API for scripts and other apps</h3>
+          <p className="mt-1 max-w-md leading-relaxed text-muted">
+            Pair once with the PIN above — <span className="font-mono">POST /api/pair</span> — then send that token as a
+            Bearer header. The same token works here and on your phone:
+          </p>
+          <pre className="mt-2 max-w-md overflow-x-auto rounded-lg border border-line bg-surface p-3 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{`GET  /api/v1/health
+GET  /api/v1/conversations
+POST /api/v1/conversations           {"text": "…"}
+POST /api/v1/conversations/:id/messages
+POST /api/v1/conversations/:id/stop
+POST /api/v1/conversations/:id/approvals/:stepId   {"approve": true}`}</pre>
+          <p className="mt-2 max-w-md leading-relaxed text-muted">
+            Handy for a desktop widget, a home-automation button, or another assistant driving Hermes. Chat only —
+            keys, settings and files stay out of reach, and approvals follow the toggle above.
+          </p>
+        </section>
+      )}
       {phone.running && <Pairing phone={phone} onNewPin={() => void call(() => desktop.newPin())} />}
       {phone.devices.length > 0 && (
         <section className="py-4">

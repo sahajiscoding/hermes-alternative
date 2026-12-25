@@ -528,3 +528,25 @@ test('a running command streams its output instead of going quiet', async () => 
   assert.match(outcome.result, /second line/)
   assert.match(outcome.result, /^\$ node -e/)
 })
+
+test('the app is pinged when a step waits and when a reply lands', async (t) => {
+  const root = project()
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const kinds = []
+  chat.onNeedsYou = (kind) => kinds.push(kind)
+  provider.scripts = [
+    {
+      chunks: ['Making a file.'],
+      toolCalls: [{ name: 'write_file', arguments: JSON.stringify({ path: 'ping.txt', content: 'x' }) }],
+    },
+    { chunks: ['Done.'] },
+  ]
+
+  const id = await chat.send({ text: 'Make a file', model: OPENAI, mode: 'standard', workspace: root })
+  const waiting = await stepAt(store, id, 'waiting')
+  assert.deepEqual(kinds, ['approval'])
+  await chat.approveStep(id, waiting.id, true)
+  await finished(id)
+  assert.deepEqual(kinds, ['approval', 'finished'])
+})

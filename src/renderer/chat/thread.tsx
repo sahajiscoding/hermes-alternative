@@ -16,7 +16,7 @@ interface Props {
   onEdit: (messageId: string, text: string) => Promise<boolean>
   onRetry: () => void
   onApprove: (stepId: string, approve: boolean) => void
-  onUndo: (stepId: string) => void
+  onUndo?: (stepId: string) => void
   /** Saves a reply's files into a folder the user picks. Absent on phones, and while busy. */
   onSaveFiles?: (files: ArtifactFile[]) => void
 }
