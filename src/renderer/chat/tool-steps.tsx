@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Brain, Check, ChevronRight, FileText, Files, FolderOpen, ListTodo, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
 import { lineDiff, onlyChanges } from '../lib/diff'
@@ -10,6 +10,19 @@ export function Thinking({ text, streaming }: { text: string; streaming: boolean
   const [open, setOpen] = useState(false)
   // While it is still thinking there is nothing else to read, so it stays open.
   const shown = streaming || open
+  const box = useRef<HTMLParagraphElement>(null)
+  const [seconds, setSeconds] = useState(0)
+  // Follow the newest thought as it arrives, and keep count of the quiet stretch.
+  useEffect(() => {
+    if (box.current) box.current.scrollTop = box.current.scrollHeight
+  }, [text, shown])
+  useEffect(() => {
+    if (!streaming) return
+    setSeconds(0)
+    const started = Date.now()
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000)
+    return () => clearInterval(timer)
+  }, [streaming])
   return (
     <div className="mb-3 overflow-hidden rounded-xl border border-line bg-ground/60">
       <button
@@ -19,11 +32,16 @@ export function Thinking({ text, streaming }: { text: string; streaming: boolean
         className="flex w-full items-center gap-2 px-3 py-2 text-sm text-muted hover:text-ink"
       >
         <Brain className={cn('size-4 shrink-0', streaming && 'animate-pulse text-blue')} />
-        <span className="flex-1 text-left">{streaming ? 'Thinking…' : 'What it was thinking'}</span>
+        <span className="flex-1 text-left">
+          {streaming ? `Thinking… ${seconds > 0 ? `${seconds}s` : ''}` : 'What it was thinking'}
+        </span>
         <ChevronRight className={cn('size-4 shrink-0 transition-transform', shown && 'rotate-90')} />
       </button>
       {shown && (
-        <p className="max-h-64 overflow-y-auto border-t border-line px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-muted wrap-anywhere">
+        <p
+          ref={box}
+          className="max-h-64 overflow-y-auto border-t border-line px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-muted wrap-anywhere"
+        >
           {text}
         </p>
       )}
@@ -118,7 +136,7 @@ function Step({
         aria-expanded={open}
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm"
       >
-        <Icon className={cn('size-4 shrink-0', waiting ? 'text-blue' : 'text-muted')} />
+        <Icon className={cn('size-4 shrink-0', waiting || step.status === 'running' ? 'animate-pulse text-blue' : 'text-muted')} />
         <span className={cn('min-w-0 flex-1 truncate', step.status === 'failed' && 'text-red')}>
           {step.status === 'rejected' ? (step.name === 'run_command' ? 'Didn’t run: ' : 'Not changed: ') : ''}
           {label}

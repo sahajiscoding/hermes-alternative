@@ -1,7 +1,7 @@
 import { memo, useDeferredValue, useMemo, useState } from 'react'
 import { Check, Copy, FolderDown, Pencil, RotateCcw } from 'lucide-react'
 import { extractArtifacts } from '../../shared/artifacts'
-import type { ArtifactFile, ChatMessage } from '../../shared/types'
+import type { ArtifactFile, ChatMessage, ToolStep } from '../../shared/types'
 import { useCopy } from '../lib/copy'
 import { cn } from '../lib/utils'
 import { Button, IconButton, Modal, Problem, fieldClass } from '../ui'
@@ -117,12 +117,20 @@ export const AssistantMessage = memo(function AssistantMessage({
   const [names, setNames] = useState<string[]>([])
   const canSave = !streaming && !!onSaveFiles && artifacts.length > 0 && !message.error
   const thinkingNow = streaming && !!thinking && !text
+  const activeStep = [...steps].reverse().find((step) => step.status === 'waiting' || step.status === 'running')
+  const activity = activeStep
+    ? activityOf(activeStep)
+    : thinkingNow
+      ? 'is thinking'
+      : 'is replying'
   return (
     <div className="group">
       <div className="mb-2 flex items-center gap-2.5 text-sm" title={new Date(message.createdAt).toLocaleString()}>
         <Wing beating={streaming} />
         <span className="truncate font-medium">{model}</span>
-        {streaming && !message.content && <span className="shrink-0 text-muted">{thinkingNow ? 'is thinking' : 'is replying'}</span>}
+        {streaming && (activeStep || !message.content) && (
+          <span className="min-w-0 truncate text-muted">{activity}</span>
+        )}
         {message.cutOff === 'stopped' && <span className="shrink-0 text-muted">stopped early</span>}
       </div>
       {showThinking && thinking && <Thinking text={thinking} streaming={thinkingNow} />}
@@ -192,3 +200,32 @@ export const AssistantMessage = memo(function AssistantMessage({
     </div>
   )
 })
+
+/** What the reply is doing right now, in a phrase — shown instead of a bare spinner. */
+function activityOf(step: ToolStep): string {
+  switch (step.name) {
+    case 'run_command':
+      return `is running “${String(step.input.command ?? '')}”`
+    case 'list_files':
+      return 'is looking around the folder'
+    case 'glob_files':
+      return 'is finding files'
+    case 'read_file':
+      return `is reading ${String(step.input.path ?? 'a file')}`
+    case 'search_files':
+      return `is searching for “${String(step.input.query ?? '')}”`
+    case 'update_todos':
+      return 'is planning the work'
+    case 'write_file':
+      return `is writing ${String(step.input.path ?? 'a file')}`
+    case 'edit_file':
+      return `is changing ${String(step.input.path ?? 'a file')}`
+    case 'save_memory':
+      return 'is saving a lesson'
+    case 'create_skill':
+      return 'is writing up a skill'
+    default:
+      return 'is working'
+  }
+}
+

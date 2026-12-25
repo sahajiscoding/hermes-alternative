@@ -163,6 +163,7 @@ export async function runTool(
   name: string,
   input: Record<string, unknown>,
   signal?: AbortSignal,
+  onOutput?: (outputSoFar: string) => void,
 ): Promise<ToolOutcome> {
   if (name === 'list_files') {
     const entries = workspace.list(input.path)
@@ -196,7 +197,7 @@ export async function runTool(
 
   if (name === 'run_command') {
     const command = need(input.command, 'command')
-    return { result: await runCommand(workspace, command, timeoutOf(input.timeout_s), signal) }
+    return { result: await runCommand(workspace, command, timeoutOf(input.timeout_s), signal, onOutput) }
   }
 
   if (name === 'write_file') {
@@ -250,7 +251,7 @@ const DEFAULT_TIMEOUT_S = 120
  * Runs a command in the chat's folder and hands back everything it printed.
  * Stopping the reply, or running out of time, ends the command too.
  */
-function runCommand(workspace: Workspace, command: string, timeoutS: number, signal?: AbortSignal): Promise<string> {
+function runCommand(workspace: Workspace, command: string, timeoutS: number, signal?: AbortSignal, onOutput?: (outputSoFar: string) => void): Promise<string> {
   if (signal?.aborted) return Promise.reject(new Error('stopped'))
   return new Promise<string>((resolve, reject) => {
     const child = spawn(command, {
@@ -266,6 +267,8 @@ function runCommand(workspace: Workspace, command: string, timeoutS: number, sig
       const text = chunk.toString('utf8')
       if (output.length < MAX_OUTPUT) output += text.slice(0, MAX_OUTPUT - output.length)
       else truncated = true
+      // Live output, so a long install or test run shows what it is doing.
+      onOutput?.(output)
     }
     child.stdout?.on('data', collect)
     child.stderr?.on('data', collect)

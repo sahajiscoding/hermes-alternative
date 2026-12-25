@@ -503,7 +503,19 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         return
       }
       if (auto) step.auto = true
-      const outcome = await runTool(workspace, call.name, call.input, signal)
+      if (call.name === 'run_command') {
+        // Named as running, with output streamed in, rather than a bare wait.
+        step.status = 'running'
+        this.announce(conversation)
+      }
+      let announced = 0
+      const outcome = await runTool(workspace, call.name, call.input, signal, (output) => {
+        const now = Date.now()
+        if (now - announced < 80) return
+        announced = now
+        step.result = `$ ${String(call.input.command ?? '')}\n${output}`
+        this.announce(conversation)
+      })
       step.status = 'done'
       step.result = outcome.result
       if (outcome.path !== undefined) step.path = outcome.path
