@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { FolderOpen, Trash2, X } from 'lucide-react'
+import { Coffee, FolderOpen, Trash2, Webhook, X } from 'lucide-react'
 import type { DesktopApi, ProviderState, ScheduledTask, Settings } from '../../shared/types'
 import { modelName } from '../lib/models'
 import { nextCronAfter } from '../../shared/cron'
@@ -36,6 +36,8 @@ export function TasksPanel({
   const [schedule, setSchedule] = useState<'interval' | 'cron'>('interval')
   const [cronText, setCronText] = useState('0 9 * * 1-5')
   const [cronError, setCronError] = useState<string | null>(null)
+  const [watchText, setWatchText] = useState('')
+  const [webhookOn, setWebhookOn] = useState(false)
   const tasks = settings.tasks ?? []
   const runs = settings.taskRuns ?? []
 
@@ -67,8 +69,12 @@ export function TasksPanel({
       enabled: true,
       createdAt: now,
       nextRunAt,
+      watchPath: watchText.trim() || undefined,
+      webhookToken: webhookOn ? crypto.randomUUID() : undefined,
     }
     setPrompt('')
+    setWatchText('')
+    setWebhookOn(false)
     save([...tasks, task])
   }
 
@@ -87,8 +93,21 @@ export function TasksPanel({
         </p>
         <p className="mt-1 max-w-md text-sm text-muted">
           Prompts that run themselves on a timer, while Hermes is open. Each run starts a new chat — in the task’s
-          folder if it has one — and pings you when it lands, like any finished reply.
+          folder if it has one — and pings you when it lands, like any finished reply. Tasks can also fire when a
+          folder changes, or from a webhook other tools can call.
         </p>
+        <Button
+          className="mt-3 h-8 gap-1.5"
+          disabled={busy}
+          onClick={() =>
+            void call(async () => {
+              const id = await desktop.createMorningBrief()
+              onOpenChat?.(id)
+            })
+          }
+        >
+          <Coffee className="size-4" /> Open morning brief
+        </Button>
       </div>
 
       {tasks.length === 0 ? (
@@ -103,7 +122,14 @@ export function TasksPanel({
                 {task.cron ? `cron “${task.cron}”` : intervalLabel(task.everyMinutes)}
                 {task.nextRunAt ? ` · next ${new Date(task.nextRunAt).toLocaleString()}` : ''}
                 {task.folder ? ` · ${baseName(task.folder)}` : ' · no folder'}
+                {task.watchPath ? ` · watches ${baseName(task.watchPath)}` : ''}
                 {` · ${task.lastRunAt ? `last ran ${new Date(task.lastRunAt).toLocaleString()}` : 'not run yet'}`}
+                {task.webhookToken && (
+                  <>
+                    {' · '}
+                    <span className="font-mono text-xs">POST http://127.0.0.1:47321/triggers/{task.webhookToken}</span>
+                  </>
+                )}
               </>
             }
           >
@@ -219,6 +245,30 @@ export function TasksPanel({
               : 'Choose a model in a chat first'}
           </span>
         </div>
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+          <input
+            aria-label="Folder whose changes run this task"
+            value={watchText}
+            onChange={(event) => setWatchText(event.target.value)}
+            placeholder="Also run when this folder changes (optional)"
+            className={`${fieldClass} w-72`}
+          />
+          <label className="flex cursor-pointer items-center gap-2 text-sm text-muted">
+            <input
+              type="checkbox"
+              checked={webhookOn}
+              onChange={(event) => setWebhookOn(event.target.checked)}
+              className="size-4 accent-blue"
+            />
+            <Webhook className="size-4" /> Webhook trigger
+          </label>
+        </div>
+        {webhookOn && (
+          <p className="mt-1.5 text-xs text-muted">
+            After adding the task, its row shows a local URL — anything that can POST to it (with the secret token in
+            the path) starts a run. Keep the token secret; it is a key to your PC’s agent.
+          </p>
+        )}
         {cronError && <p className="mt-2 text-xs text-red">{cronError}</p>}
         <div className="mt-3 flex items-center justify-between gap-4">
           <p className="text-sm text-muted">

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AppWindow, ArrowUpDown, AudioLines, Bot, Brain, Camera, Check, ChevronRight, Clock, Command, Crosshair, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Move, Network, Pencil, Search, Sparkles, SquareMousePointer, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
-import { lineDiff, onlyChanges } from '../lib/diff'
+import { lineDiff, onlyChanges, type DiffLine } from '../lib/diff'
 import { cn } from '../lib/utils'
 import { Button } from '../ui'
 
@@ -132,18 +132,31 @@ const VERBS: Record<string, string> = {
 /** The files a reply touched, and any change still waiting for an answer. */
 export function ToolSteps({
   steps,
+  messageId,
   onApprove,
   onUndo,
+  onUndoTurn,
   canApprove,
 }: {
   steps: ToolStep[]
-  onApprove?: (stepId: string, approve: boolean) => void
+  messageId?: string
+  onApprove?: (stepId: string, approve: boolean, content?: string) => void
   onUndo?: (stepId: string) => void
+  /** Puts back every file this one reply changed. Absent on phones. */
+  onUndoTurn?: (messageId: string) => void
   /** False on phones, which can’t reach the files on the PC. */
   canApprove: boolean
 }) {
+  const undoable = steps.filter((step) => changedAFile(step) && !step.undone).length
   return (
     <div className="mb-3 space-y-2">
+      {onUndoTurn && messageId && undoable > 0 && (
+        <div className="flex justify-end">
+          <Button kind="quiet" className="h-7 px-2 text-xs" onClick={() => onUndoTurn(messageId)}>
+            <Undo2 className="size-3.5" /> Undo all changes in this reply ({undoable})
+          </Button>
+        </div>
+      )}
       {steps.map((step) => (
         <Step key={step.id} step={step} onApprove={onApprove} onUndo={onUndo} canApprove={canApprove} />
       ))}
@@ -158,11 +171,13 @@ function Step({
   canApprove,
 }: {
   step: ToolStep
-  onApprove?: (stepId: string, approve: boolean) => void
+  onApprove?: (stepId: string, approve: boolean, content?: string) => void
   onUndo?: (stepId: string) => void
   canApprove: boolean
 }) {
   const [open, setOpen] = useState(step.status === 'waiting')
+  /** File body rebuilt from the hunks the user kept; undefined means "as proposed". */
+  const [editedContent, setEditedContent] = useState<string | undefined>(undefined)
   const Icon = ICONS[step.name] ?? FileText
   const name = step.path ?? (typeof step.input.path === 'string' ? step.input.path : undefined)
   const waiting = step.status === 'waiting' && (PERMISSION_NAMES.has(step.name) || step.needsApproval === true)
@@ -267,6 +282,11 @@ function Step({
             Auto
           </span>
         )}
+        {step.edited && (
+          <span className="shrink-0 rounded-full bg-blue/10 px-1.5 py-0.5 text-[11px] font-medium text-blue" title="You chose which parts of this change were applied">
+            Edited
+          </span>
+        )}
         {step.status === 'done' && !step.undone && <Check className="size-4 shrink-0 text-muted" />}
         {step.status === 'rejected' && <X className="size-4 shrink-0 text-muted" />}
         {step.status === 'failed' && <X className="size-4 shrink-0 text-red" />}
@@ -275,7 +295,7 @@ function Step({
 
       {open && (
         <div className="space-y-2 border-t border-line px-3 py-2.5">
-          {isChange(step) && <Difference step={step} />}
+          {isChange(step) && <Difference step={step} onEditedContent={waiting ? setEditedContent : undefined} />}
           {step.name === 'update_todos' && <Todos step={step} />}
           {!isChange(step) && step.name !== 'update_todos' && step.result && (
             <pre className="max-h-56 overflow-auto text-xs leading-relaxed whitespace-pre-wrap text-muted wrap-anywhere">
@@ -300,8 +320,21 @@ function Step({
               <Button className="h-8" onClick={() => onApprove(step.id, false)}>
                 {approvalWords(step).no}
               </Button>
-              <Button kind="primary" className="h-8" onClick={() => onApprove(step.id, true)}>
-                {approvalWords(step).yes}
+              <Button
+                kind="primary"
+                className="h-8"
+                onClick={() => {
+                  if (editedContent === undefined) {
+                    onApprove(step.id, true)
+                  } else {
+                    // Everything unticked: the file stays as it is, which is a refusal.
+                    const beforeText = step.created ? '' : (step.before ?? '')
+                    if (editedContent === beforeText) onApprove(step.id, false)
+                    else onApprove(step.id, true, editedContent)
+                  }
+                }}
+              >
+                {editedContent !== undefined ? 'Apply selected' : approvalWords(step).yes}
               </Button>
             </>
           )}
@@ -414,15 +447,81 @@ function Todos({ step }: { step: ToolStep }) {
   )
 }
 
+/** Splits diff lines into hunks: runs of changes separated by untouched lines. */
+function hunksOf(ops: DiffLine[]): DiffLine[][] {
+  const hunks: DiffLine[][] = []
+  let current: DiffLine[] | null = null
+  for (const line of ops) {
+    if (line.kind === 'same') {
+      current = null
+      continue
+    }
+    if (!current) {
+      current = []
+      hunks.push(current)
+    }
+    current.push(line)
+  }
+  return hunks
+}
+
+/** Rebuilds the file with only the kept hunks applied. */
+function applyHunks(ops: DiffLine[], rejected: ReadonlySet<number>): string {
+  const out: string[] = []
+  let hunk = -1
+  let inChange = false
+  for (const line of ops) {
+    if (line.kind === 'same') {
+      inChange = false
+      out.push(line.text)
+      continue
+    }
+    if (!inChange) {
+      hunk++
+      inChange = true
+    }
+    if (line.kind === 'added' && !rejected.has(hunk)) out.push(line.text)
+    if (line.kind === 'removed' && rejected.has(hunk)) out.push(line.text)
+  }
+  return out.join('\n')
+}
+
 /** Shows what the file holds now and what it would hold afterwards. */
-function Difference({ step }: { step: ToolStep }) {
+function Difference({
+  step,
+  onEditedContent,
+}: {
+  step: ToolStep
+  /** While waiting, reports the file rebuilt from the unticked hunks (undefined = as proposed). */
+  onEditedContent?: (content: string | undefined) => void
+}) {
   const [open, setOpen] = useState(step.status === 'waiting')
+  const [rejected, setRejected] = useState<ReadonlySet<number>>(new Set())
   const after = proposed(step)
   const before = step.created ? '' : (step.before ?? '')
   if (after === null) return null
-  const lines = onlyChanges(lineDiff(before, after))
+  const interactive =
+    step.status === 'waiting' && (step.name === 'write_file' || step.name === 'edit_file')
+  const ops = lineDiff(before, after)
+
+  // Report the rebuilt content whenever the kept set changes. `ops` is stable
+  // for one step (before/proposed don't move while it waits).
+  useEffect(() => {
+    if (!interactive || !onEditedContent) return
+    onEditedContent(rejected.size ? applyHunks(ops, rejected) : undefined)
+  }, [rejected, interactive, onEditedContent])
+
+  const lines = onlyChanges(ops)
   const added = lines.filter((line) => line.kind === 'added').length
   const removed = lines.filter((line) => line.kind === 'removed').length
+  const hunks = hunksOf(ops)
+  const toggle = (index: number) =>
+    setRejected((prev) => {
+      const next = new Set(prev)
+      if (next.has(index)) next.delete(index)
+      else next.add(index)
+      return next
+    })
 
   return (
     <div>
@@ -434,7 +533,45 @@ function Difference({ step }: { step: ToolStep }) {
         </span>
         <ChevronRight className={cn('size-3.5 transition-transform', open && 'rotate-90')} />
       </button>
-      {open && (
+      {open && interactive && hunks.length > 1 && (
+        <div className="mt-1.5 space-y-2">
+          <p className="text-xs text-muted">Untick a change to leave that part of the file as it is.</p>
+          {hunks.map((hunk, hunkIndex) => (
+            <div key={hunkIndex} className="rounded-lg border border-line bg-surface">
+              <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-xs font-medium">
+                <input
+                  type="checkbox"
+                  checked={!rejected.has(hunkIndex)}
+                  onChange={() => toggle(hunkIndex)}
+                  className="size-4 accent-blue"
+                />
+                Change {hunkIndex + 1}
+                <span className="font-mono text-blue">+{hunk.filter((l) => l.kind === 'added').length}</span>
+                <span className="font-mono text-red">−{hunk.filter((l) => l.kind === 'removed').length}</span>
+              </label>
+              <pre className="max-h-56 overflow-auto px-2 pb-2 text-xs leading-relaxed">
+                {hunk.map((line, index) => (
+                  <div
+                    key={index}
+                    className={cn(
+                      'px-2 whitespace-pre-wrap wrap-anywhere',
+                      line.kind === 'added' && 'bg-blue/10',
+                      line.kind === 'removed' && 'bg-red/10 text-red',
+                      rejected.has(hunkIndex) && 'opacity-40',
+                    )}
+                  >
+                    <span className="mr-2 inline-block w-2 text-muted select-none">
+                      {line.kind === 'added' ? '+' : '−'}
+                    </span>
+                    {line.text || ' '}
+                  </div>
+                ))}
+              </pre>
+            </div>
+          ))}
+        </div>
+      )}
+      {open && (!interactive || hunks.length <= 1) && (
         <pre className="mt-1.5 max-h-72 overflow-auto rounded-lg border border-line bg-surface text-xs leading-relaxed">
           {lines.map((line, index) =>
             line.kind === 'gap' ? (

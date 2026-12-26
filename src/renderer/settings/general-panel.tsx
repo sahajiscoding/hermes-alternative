@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import type { DesktopApi, Settings, Theme } from '../../shared/types'
+import type { DesktopApi, ModelRef, ProviderState, Settings, Theme } from '../../shared/types'
+import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
 import { Button, Confirm, Problem, fieldClass } from '../ui'
 import { Row, useCall } from './settings-dialog'
@@ -10,7 +11,17 @@ const THEMES: [Theme, string][] = [
   ['system', 'Match Windows'],
 ]
 
-export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi; settings: Settings; chats: number }) {
+export function GeneralPanel({
+  desktop,
+  settings,
+  chats,
+  providers,
+}: {
+  desktop: DesktopApi
+  settings: Settings
+  chats: number
+  providers: ProviderState[]
+}) {
   const { busy, error, call } = useCall()
   const [instructions, setInstructions] = useState(settings.instructions)
   const [confirming, setConfirming] = useState(false)
@@ -51,6 +62,18 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
   }
   const [searchKey, setSearchKey] = useState('')
   const [backupNote, setBackupNote] = useState<string | null>(null)
+  const [profileNote, setProfileNote] = useState<string | null>(null)
+  const [fallbackPick, setFallbackPick] = useState('')
+  const [daemonBudgetText, setDaemonBudgetText] = useState(settings.daemonBudgetUsd ? String(settings.daemonBudgetUsd) : '')
+  const [daemonGoalsText, setDaemonGoalsText] = useState((settings.daemonGoals ?? []).join('\n'))
+  const [hotkeyText, setHotkeyText] = useState(settings.quickHotkey ?? 'CommandOrControl+Alt+H')
+  const fallbackModels = settings.fallbackModels ?? []
+  const connectedModels: ModelRef[] = providers
+    .filter((provider) => provider.connected)
+    .flatMap((provider) => provider.models.map((model) => ({ provider: provider.id, id: model.id })))
+  const inChain = (ref: ModelRef) =>
+    fallbackModels.some((entry) => entry.provider === ref.provider && entry.id === ref.id) ||
+    (settings.model?.provider === ref.provider && settings.model?.id === ref.id)
   const changed = instructions !== settings.instructions
 
   return (
@@ -270,6 +293,158 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
         </p>
       </div>
 
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="fallbacks">
+          Fallback models
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          If a reply cannot even start on the chat’s model — provider down, rate-limited, key missing — the next model
+          here takes over that reply. Models already chosen for a chat still go first; this is the safety net, and it
+          keeps daemon agents alive through provider hiccups.
+        </p>
+        {fallbackModels.length > 0 && (
+          <ul className="mt-3 max-w-md space-y-1.5 text-sm">
+            {fallbackModels.map((ref, index) => (
+              <li key={`${ref.provider}:${ref.id}`} className="flex items-center gap-2">
+                <span className="text-xs text-muted">#{index + 1}</span>
+                <span className="min-w-0 flex-1 truncate">{modelName(ref, providers)}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${modelName(ref, providers)} from the fallback chain`}
+                  onClick={() =>
+                    void call(() =>
+                      desktop.updateSettings({
+                        fallbackModels: fallbackModels.filter(
+                          (entry) => !(entry.provider === ref.provider && entry.id === ref.id),
+                        ),
+                      }),
+                    )
+                  }
+                  className="shrink-0 rounded-full border border-line px-2 py-0.5 text-xs text-muted hover:text-ink"
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="mt-3 flex max-w-md gap-2">
+          <select
+            aria-label="Model to add to the fallback chain"
+            value={fallbackPick}
+            onChange={(event) => setFallbackPick(event.target.value)}
+            className={`${fieldClass} min-w-0 flex-1`}
+          >
+            <option value="">Choose a connected model…</option>
+            {connectedModels.map((ref) => (
+              <option key={`${ref.provider}:${ref.id}`} value={`${ref.provider}:${ref.id}`} disabled={inChain(ref)}>
+                {modelName(ref, providers)}
+                {inChain(ref) ? ' (already in line)' : ''}
+              </option>
+            ))}
+          </select>
+          <Button
+            className="h-9 shrink-0"
+            disabled={!fallbackPick || busy}
+            onClick={() => {
+              const [provider, ...rest] = fallbackPick.split(':')
+              const ref: ModelRef = { provider: provider as ModelRef['provider'], id: rest.join(':') }
+              void call(() => desktop.updateSettings({ fallbackModels: [...fallbackModels, ref] }))
+              setFallbackPick('')
+            }}
+          >
+            Add
+          </Button>
+        </div>
+        {connectedModels.length === 0 && (
+          <p className="mt-2 text-xs text-muted">Connect a provider in Settings → Models first.</p>
+        )}
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="daemon-settings">
+          Daemon agents
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          A daemon works a chat toward a goal in the background, round by round. These defaults apply to every chat.
+        </p>
+        <label className="mt-3 block max-w-md text-sm">
+          <span className="text-muted">Stop a daemon after it spends about (USD, blank = no cap)</span>
+          <input
+            aria-label="Daemon budget cap in US dollars"
+            inputMode="decimal"
+            value={daemonBudgetText}
+            onChange={(event) => setDaemonBudgetText(event.target.value)}
+            onBlur={() => {
+              const value = Number.parseFloat(daemonBudgetText)
+              const cap = daemonBudgetText.trim() && Number.isFinite(value) && value > 0 ? value : undefined
+              if (cap !== settings.daemonBudgetUsd) void call(() => desktop.updateSettings({ daemonBudgetUsd: cap }))
+            }}
+            placeholder="No cap"
+            className={`${fieldClass} mt-1 w-40`}
+          />
+        </label>
+        <label className="mt-3 flex max-w-md cursor-pointer items-start gap-3 text-sm">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.daemonWorktree)}
+            onChange={(event) => void call(() => desktop.updateSettings({ daemonWorktree: event.target.checked }))}
+            className="mt-0.5 size-4 shrink-0 accent-blue"
+          />
+          <span>
+            Start daemon prompts in a git worktree
+            <span className="mt-0.5 block text-xs text-muted">
+              The daemon works on its own branch beside your folder; you review and merge (or discard) when it
+              finishes. The checkbox in the daemon prompt can still turn it off per run.
+            </span>
+          </span>
+        </label>
+        <div className="mt-4 max-w-md">
+          <label htmlFor="daemon-goals" className="text-sm text-muted">
+            Saved goal templates (one per line — offered when starting a daemon)
+          </label>
+          <textarea
+            id="daemon-goals"
+            rows={3}
+            value={daemonGoalsText}
+            onChange={(event) => setDaemonGoalsText(event.target.value)}
+            className={`${fieldClass} mt-1 block w-full resize-y`}
+          />
+          <Button
+            className="mt-2 h-8"
+            disabled={busy}
+            onClick={() => {
+              const goals = daemonGoalsText.split('\n').map((line) => line.trim()).filter(Boolean)
+              void call(() => desktop.updateSettings({ daemonGoals: goals.length ? goals : undefined }))
+            }}
+          >
+            Save goal templates
+          </Button>
+        </div>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="quick-hotkey">
+          Quick-prompt hotkey
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Press this anywhere in Windows to summon a small prompt box; what you send opens as a new chat. Electron
+          accelerator syntax — e.g. <span className="font-mono text-xs">CommandOrControl+Alt+H</span> or{' '}
+          <span className="font-mono text-xs">CommandOrControl+Shift+Space</span>.
+        </p>
+        <input
+          aria-label="Quick-prompt hotkey"
+          value={hotkeyText}
+          onChange={(event) => setHotkeyText(event.target.value)}
+          onBlur={() => {
+            const value = hotkeyText.trim()
+            const next = value && value !== 'CommandOrControl+Alt+H' ? value : undefined
+            if (next !== settings.quickHotkey) void call(() => desktop.updateSettings({ quickHotkey: next }))
+          }}
+          className={`${fieldClass} mt-2 w-72 font-mono text-xs`}
+        />
+      </div>
+
       <Row
         title="Chat backup"
         detail={backupNote ?? 'Export every chat to one JSON file, or bring chats back from an earlier backup.'}
@@ -305,6 +480,66 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
             Import backup
           </Button>
         </div>
+      </Row>
+
+      <Row
+        title="Full profile backup"
+        detail={
+          profileNote ??
+          'Chats and settings in one file, for moving to another PC. API keys are encrypted per-machine and never included — enter them again after importing.'
+        }
+      >
+        <div className="flex shrink-0 flex-wrap gap-2">
+          <Button
+            className="h-8"
+            disabled={busy}
+            onClick={() =>
+              void call(async () => {
+                const json = await desktop.exportProfile()
+                const saved = await desktop.saveTextFile('hermes-profile.json', json)
+                setProfileNote(saved ? 'Profile file saved.' : 'Export cancelled.')
+              })
+            }
+          >
+            Export profile
+          </Button>
+          <label className={`inline-flex h-8 items-center rounded-lg border border-line px-3 text-sm ${busy ? 'pointer-events-none opacity-50' : 'cursor-pointer hover:bg-hover'}`}>
+            Import profile
+            <input
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                if (!file) return
+                void call(async () => {
+                  const text = await file.text()
+                  const count = await desktop.importProfile(text)
+                  setProfileNote(`Imported ${count} chat${count === 1 ? '' : 's'} and your settings.`)
+                })
+              }}
+            />
+          </label>
+        </div>
+      </Row>
+
+      <Row
+        title="Audit log"
+        detail="A plain-text record of tool calls, approvals, undos and daemon events on this PC — handy for reviewing what a background run actually did."
+      >
+        <Button
+          className="h-8 shrink-0"
+          disabled={busy}
+          onClick={() =>
+            void call(async () => {
+              const log = await desktop.getAuditLog()
+              await desktop.saveTextFile('hermes-audit.jsonl', log)
+            })
+          }
+        >
+          Download audit log
+        </Button>
       </Row>
 
       <Row title="Chat history" detail={chats === 0 ? 'There are no chats on this PC.' : `${chats} ${chats === 1 ? 'chat' : 'chats'}, stored on this PC only.`}>

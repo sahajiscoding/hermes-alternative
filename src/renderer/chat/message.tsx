@@ -116,6 +116,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   onRetry,
   onApprove,
   onUndo,
+  onUndoTurn,
   onSaveFiles,
   onFork,
   pricing,
@@ -130,8 +131,9 @@ export const AssistantMessage = memo(function AssistantMessage({
   onRetry?: () => void
   /** Branch a copy of the chat ending at this reply. Absent while a reply is running. */
   onFork?: () => void
-  onApprove?: (stepId: string, approve: boolean) => void
+  onApprove?: (stepId: string, approve: boolean, content?: string) => void
   onUndo?: (stepId: string) => void
+  onUndoTurn?: (messageId: string) => void
   /** Ask where this reply’s files should live, then save them there. Absent on phones. */
   onSaveFiles?: (files: ArtifactFile[]) => void
   /** Per-model price overrides, for the estimated cost beside the token count. */
@@ -192,7 +194,16 @@ export const AssistantMessage = memo(function AssistantMessage({
         )}
       </div>
       {showThinking && thinking && <Thinking text={thinking} streaming={thinkingNow} />}
-      {steps.length > 0 && <ToolSteps steps={steps} canApprove={canApprove} onApprove={onApprove} onUndo={onUndo} />}
+      {steps.length > 0 && (
+        <ToolSteps
+          steps={steps}
+          messageId={message.id}
+          canApprove={canApprove}
+          onApprove={onApprove}
+          onUndo={onUndo}
+          onUndoTurn={onUndoTurn}
+        />
+      )}
       {text && <Markdown text={text} />}
       {message.error && <Problem className={cn(text && 'mt-3')}>{message.error}</Problem>}
       {message.cutOff === 'length' && (

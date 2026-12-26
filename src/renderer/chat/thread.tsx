@@ -16,8 +16,9 @@ interface Props {
   canApprove: boolean
   onEdit: (messageId: string, text: string) => Promise<boolean>
   onRetry: () => void
-  onApprove: (stepId: string, approve: boolean) => void
+  onApprove: (stepId: string, approve: boolean, content?: string) => void
   onUndo?: (stepId: string) => void
+  onUndoTurn?: (messageId: string) => void
   /** Saves a reply's files into a folder the user picks. Absent on phones, and while busy. */
   onSaveFiles?: (files: ArtifactFile[]) => void
   /** Folds older turns into a summary. Desktop only; absent on phones. */
@@ -29,7 +30,7 @@ interface Props {
 }
 
 /** Mount with the conversation id as `key`, so each one starts at its newest message. */
-export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles, onCompact, onFork, pricing }: Props) {
+export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onUndoTurn, onSaveFiles, onCompact, onFork, pricing }: Props) {
   const { messages, busy } = conversation
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -145,6 +146,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
                 onFork={!busy && onFork ? () => onFork(message.id) : undefined}
                 onApprove={onApprove}
                 onUndo={onUndo}
+                onUndoTurn={onUndoTurn}
                 onSaveFiles={busy ? undefined : onSaveFiles}
                 pricing={pricing}
               />

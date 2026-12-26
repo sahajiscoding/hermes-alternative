@@ -8,6 +8,7 @@ import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
 import { SettingsDialog, type Section } from '../settings/settings-dialog'
 import { Button, Confirm, Modal, Problem } from '../ui'
+import { formatCost } from '../../shared/pricing'
 import type { ChatActions } from './chat-menu'
 import { Composer, type SlashCommand } from './composer'
 import { ModelPicker } from './model-picker'
@@ -151,6 +152,19 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const daemonOn = Boolean(daemon?.active)
   const [daemonPrompt, setDaemonPrompt] = useState(false)
   const [daemonGoal, setDaemonGoal] = useState('')
+  const [daemonWorktree, setDaemonWorktree] = useState(false)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setPaletteOpen((value) => !value)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+  const [wtDiff, setWtDiff] = useState<string | null>(null)
   const toggleDaemon = useCallback(() => {
     if (!openId) {
       onError(new Error('Open a chat first — the daemon works on a chat.'))
@@ -160,16 +174,38 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       void run(client.setDaemon(openId, null))
       setDaemonPrompt(false)
     } else {
+      setDaemonWorktree(Boolean(app?.settings.daemonWorktree))
       setDaemonPrompt(true)
     }
-  }, [client, daemonOn, onError, openId, run])
+  }, [app?.settings.daemonWorktree, client, daemonOn, onError, openId, run])
   const startDaemon = useCallback(() => {
     const goal = daemonGoal.trim()
     if (!openId || !goal) return
-    void run(client.setDaemon(openId, goal))
+    void run(client.setDaemon(openId, goal, daemonWorktree))
     setDaemonPrompt(false)
     setDaemonGoal('')
-  }, [client, daemonGoal, openId, run])
+  }, [client, daemonGoal, daemonWorktree, openId, run])
+  const saveDaemonGoal = useCallback(() => {
+    const goal = daemonGoal.trim()
+    if (!goal || !client.desktop) return
+    const goals = app?.settings.daemonGoals ?? []
+    if (goals.includes(goal)) return
+    void run(client.desktop.updateSettings({ daemonGoals: [...goals, goal] }))
+  }, [app?.settings.daemonGoals, client, daemonGoal, run])
+  const reviewWorktree = useCallback(async () => {
+    if (!openId || !client.desktop) return
+    try {
+      setWtDiff(await client.desktop.daemonWorktreeDiff(openId))
+    } catch (error) {
+      onError(error as Error)
+    }
+  }, [client, onError, openId])
+  const mergeWorktree = useCallback(() => {
+    if (openId && client.desktop) void run(client.desktop.mergeDaemonWorktree(openId))
+  }, [client, openId, run])
+  const discardWorktree = useCallback(() => {
+    if (openId && client.desktop) void run(client.desktop.discardDaemonWorktree(openId))
+  }, [client, openId, run])
 
   const requireModel = useCallback((): ModelRef => {
     if (!model) throw new Error('Choose a model first.')
@@ -245,11 +281,16 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   )
   const onApprove = useCallback(
     // Through the client, so a paired phone can answer too when the PC allows it.
-    (stepId: string, approve: boolean) => void run(client.approveStep(openId!, stepId, approve)),
+    (stepId: string, approve: boolean, content?: string) =>
+      void run(client.approveStep(openId!, stepId, approve, content)),
     [client, openId, run],
   )
   const onUndo = useCallback(
     (stepId: string) => void run(desktop!.undoStep(openId!, stepId)),
+    [desktop, openId, run],
+  )
+  const onUndoTurn = useCallback(
+    (messageId: string) => void run(desktop!.undoTurn(openId!, messageId)),
     [desktop, openId, run],
   )
 
@@ -600,12 +641,48 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           Cancel
         </button>
       </div>
+      {(app.settings.daemonGoals ?? []).length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {(app.settings.daemonGoals ?? []).map((goal) => (
+            <button
+              key={goal}
+              type="button"
+              onClick={() => setDaemonGoal(goal)}
+              className="rounded-full border border-line px-2.5 py-1 text-xs text-muted hover:text-ink"
+            >
+              {goal.length > 42 ? `${goal.slice(0, 42)}…` : goal}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5">
+        {folder && (
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
+            <input
+              type="checkbox"
+              checked={daemonWorktree}
+              onChange={(event) => setDaemonWorktree(event.target.checked)}
+              className="size-4 accent-amber-500"
+            />
+            Work in a git worktree (isolated branch — review & merge when done)
+          </label>
+        )}
+        <button
+          type="button"
+          onClick={saveDaemonGoal}
+          disabled={!daemonGoal.trim() || (app.settings.daemonGoals ?? []).includes(daemonGoal.trim())}
+          className="text-xs text-amber-500 hover:underline disabled:opacity-40"
+        >
+          Save as goal template
+        </button>
+      </div>
     </div>
   ) : daemonOn && daemon ? (
     <div className="mb-2 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm">
       <span className="size-2 shrink-0 animate-pulse rounded-full bg-amber-500" />
       <span className="min-w-0 flex-1 truncate">
         <span className="font-medium">Daemon</span> — round {daemon.rounds} of {daemon.maxRounds}: {daemon.goal}
+        {daemon.spentUsd ? ` · ${formatCost(daemon.spentUsd)} spent` : ''}
       </span>
       <button
         type="button"
@@ -615,6 +692,87 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         Stop
       </button>
     </div>
+  ) : daemon?.worktree ? (
+    <div className="mb-2 flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-sm">
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-medium">Daemon worktree ready</span> — branch {daemon.worktree.branch}. Review the
+        changes, then merge or discard them.
+      </span>
+      <button
+        type="button"
+        onClick={() => void reviewWorktree()}
+        className="shrink-0 rounded-lg border border-line px-2.5 py-1 text-xs font-medium hover:bg-raised"
+      >
+        Review
+      </button>
+      <button
+        type="button"
+        onClick={mergeWorktree}
+        className="shrink-0 rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-medium text-black hover:opacity-90"
+      >
+        Merge
+      </button>
+      <button
+        type="button"
+        onClick={discardWorktree}
+        className="shrink-0 rounded-lg border border-red/40 px-2.5 py-1 text-xs font-medium text-red hover:bg-red/10"
+      >
+        Discard
+      </button>
+    </div>
+  ) : null
+
+  const wtDiffModal = wtDiff !== null && (
+    <Modal title="Daemon worktree changes" open onClose={() => setWtDiff(null)} className="max-w-3xl">
+      <pre className="max-h-[60vh] overflow-auto rounded-lg border border-line bg-surface p-3 text-xs leading-relaxed whitespace-pre">
+        {wtDiff || 'No changes.'}
+      </pre>
+    </Modal>
+  )
+
+  // Ctrl+K command palette: chats, slash commands, settings, actions.
+  const paletteActions: PaletteItem[] = [
+    ...app.conversations.map((entry) => ({
+      id: `chat-${entry.id}`,
+      label: entry.title,
+      hint: entry.daemon?.active ? 'Chat · daemon running' : 'Open chat',
+      run: () => open(entry.id),
+    })),
+    ...commands.map((command) => ({
+      id: `cmd-${command.id}`,
+      label: `/${command.name}`,
+      hint: command.description,
+      run: () => void command.run(),
+    })),
+    { id: 'act-new', label: 'New chat', hint: 'Action', run: () => open(null) },
+    {
+      id: 'act-brief',
+      label: 'Morning brief',
+      hint: 'Digest of the last 24 hours',
+      run: () => {
+        void (async () => {
+          if (!desktop) return
+          open(await desktop.createMorningBrief())
+        })()
+      },
+    },
+    { id: 'act-plan', label: plan ? 'Turn plan mode off' : 'Turn plan mode on', hint: 'Action', run: onPlanToggle },
+    {
+      id: 'act-daemon',
+      label: daemonOn ? 'Stop daemon agent' : 'Start daemon agent…',
+      hint: 'Action',
+      run: toggleDaemon,
+    },
+    { id: 'set-usage', label: 'Usage & spend', hint: 'Settings', run: () => setSettings('usage') },
+    { id: 'set-models', label: 'Settings → Models', hint: 'Settings', run: () => setSettings('models') },
+    { id: 'set-general', label: 'Settings → General', hint: 'Settings', run: () => setSettings('general') },
+    { id: 'set-tasks', label: 'Settings → Tasks', hint: 'Settings', run: () => setSettings('tasks') },
+    { id: 'set-tools', label: 'Settings → Tools & MCP', hint: 'Settings', run: () => setSettings('tools') },
+    { id: 'set-phone', label: 'Settings → Phone', hint: 'Settings', run: () => setSettings('phone') },
+    { id: 'set-updates', label: 'Settings → Updates', hint: 'Settings', run: () => setSettings('updates') },
+  ]
+  const paletteEl = paletteOpen ? (
+    <CommandPalette items={paletteActions} onClose={() => setPaletteOpen(false)} />
   ) : null
 
   const draftKey = openId ?? 'new'
@@ -763,6 +921,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 onRetry={onRetry}
                 onApprove={onApprove}
                 onUndo={desktop ? onUndo : undefined}
+                onUndoTurn={desktop ? onUndoTurn : undefined}
                 onSaveFiles={desktop ? onSaveFiles : undefined}
                 onCompact={onCompact}
                 onFork={forkFrom}
@@ -881,6 +1040,9 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         onClose={() => setDeleting(null)}
       />
       {client.desktop && app.update && app.phone && (
+        <>
+        {wtDiffModal}
+        {paletteEl}
         <SettingsDialog
           desktop={client.desktop}
           app={{ ...app, update: app.update, phone: app.phone }}
@@ -896,7 +1058,79 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             open(id)
           }}
         />
+        </>
       )}
+    </div>
+  )
+}
+
+
+interface PaletteItem {
+  id: string
+  label: string
+  hint?: string
+  run: () => void
+}
+
+/** Ctrl+K overlay: fuzzy-free substring search over chats, commands and settings. */
+function CommandPalette({ items, onClose }: { items: PaletteItem[]; onClose: () => void }) {
+  const [query, setQuery] = useState('')
+  const [index, setIndex] = useState(0)
+  const needle = query.trim().toLowerCase()
+  const filtered = (needle ? items.filter((item) => item.label.toLowerCase().includes(needle)) : items).slice(0, 60)
+
+  useEffect(() => setIndex(0), [query])
+  const choose = (item: PaletteItem | undefined) => {
+    if (!item) return
+    onClose()
+    item.run()
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 px-3 pt-[10vh]" onClick={onClose}>
+      <div
+        className="w-full max-w-xl overflow-hidden rounded-2xl border border-line bg-raised shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <input
+          autoFocus
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown') {
+              event.preventDefault()
+              setIndex((value) => Math.min(value + 1, filtered.length - 1))
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault()
+              setIndex((value) => Math.max(value - 1, 0))
+            } else if (event.key === 'Enter') {
+              choose(filtered[index])
+            } else if (event.key === 'Escape') {
+              onClose()
+            }
+          }}
+          placeholder="Jump to a chat, command or setting…"
+          className="w-full border-b border-line bg-transparent px-4 py-3 text-[15px] outline-none placeholder:text-muted"
+        />
+        <div className="max-h-[50vh] overflow-y-auto p-1.5">
+          {filtered.length === 0 && <p className="px-3 py-4 text-sm text-muted">Nothing matches “{query}”.</p>}
+          {filtered.map((item, itemIndex) => (
+            <button
+              key={item.id}
+              type="button"
+              onMouseEnter={() => setIndex(itemIndex)}
+              onClick={() => choose(item)}
+              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm ${
+                itemIndex === index ? 'bg-blue/15' : 'hover:bg-ground'
+              }`}
+            >
+              <span className="min-w-0 flex-1 truncate">{item.label}</span>
+              {item.hint && <span className="max-w-44 shrink-0 truncate text-xs text-muted">{item.hint}</span>}
+            </button>
+          ))}
+        </div>
+        <p className="border-t border-line px-4 py-2 text-xs text-muted">↑↓ navigate · Enter open · Esc close</p>
+      </div>
     </div>
   )
 }

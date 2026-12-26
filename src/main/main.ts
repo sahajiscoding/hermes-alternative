@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerSaveBlocker, safeStorage, shell, Tray } from 'electron'
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerSaveBlocker, safeStorage, shell, Tray } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import electronUpdater from 'electron-updater'
@@ -10,6 +10,8 @@ import { ChatService } from './chat/service.js'
 import { ElectronBrowserDriver, ElectronScreenDriver } from './chat/browser.js'
 import { ElectronDesktopDriver } from './chat/desktop.js'
 import { TaskRunner } from './chat/tasks.js'
+import { AuditLog } from './chat/audit.js'
+import { parseCliArgs, CLI_HELP, type CliCommand } from './chat/cli.js'
 import { ChatStore } from './chat/store.js'
 import { PhoneServer } from './phone/server.js'
 import { PushService } from './phone/push.js'
@@ -37,13 +39,24 @@ function start(): void {
   const store = new ChatStore(dataDir)
 
   const emit = (event: AppEvent) => {
+    if (event.type === 'settings') registerQuickHotkey()
     mainWindow?.webContents.send('hermes:event', event)
     const phoneEvent = eventForPhone(event)
     if (phoneEvent) phone.broadcast(phoneEvent)
     keepAwake(chat.busy || phone.connected)
   }
 
-  chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver(), new ElectronScreenDriver(), new ElectronDesktopDriver())
+  chat = new ChatService(
+    store,
+    new CredentialStore(dataDir, safeStorage),
+    emit,
+    systemFetch,
+    new ElectronBrowserDriver(),
+    new ElectronScreenDriver(),
+    new ElectronDesktopDriver(),
+    new AuditLog(dataDir),
+  )
+  registerQuickHotkey()
   const push = new PushService(dataDir)
   // Scheduled tasks: each due one starts a chat by itself; replies ping the user as usual.
   const tasks = new TaskRunner({
@@ -130,6 +143,7 @@ function start(): void {
   })
   app.on('before-quit', () => {
     quitting = true
+    globalShortcut.unregisterAll()
     tray?.destroy()
     tray = null
     tasks.stop()
@@ -200,6 +214,56 @@ function showWindow(): void {
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
+}
+
+let quickWindow: BrowserWindow | null = null
+let registeredHotkey = ''
+
+/** (Re)binds the quick-prompt hotkey from settings. */
+function registerQuickHotkey(): void {
+  const accelerator = chat.settings().quickHotkey?.trim() || 'CommandOrControl+Alt+H'
+  if (accelerator === registeredHotkey) return
+  if (registeredHotkey) globalShortcut.unregister(registeredHotkey)
+  registeredHotkey = globalShortcut.register(accelerator, () => toggleQuickWindow()) ? accelerator : ''
+  if (!registeredHotkey) console.warn(`[main] Quick-prompt hotkey "${accelerator}" is unavailable (already taken?).`)
+}
+
+function toggleQuickWindow(): void {
+  if (quickWindow && !quickWindow.isDestroyed()) {
+    quickWindow.close()
+    return
+  }
+  const window = new BrowserWindow({
+    width: 640,
+    height: 176,
+    frame: false,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(import.meta.dirname, '../preload/preload.cjs'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  quickWindow = window
+  window.on('closed', () => {
+    if (quickWindow === window) quickWindow = null
+  })
+  window.on('blur', () => {
+    if (!window.isDestroyed()) window.close()
+  })
+  const devServer = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL
+  const ready = devServer
+    ? window.loadURL(`${devServer}${devServer.includes('?') ? '&' : '?'}quick=1`)
+    : window.loadFile(path.join(rendererDir, 'index.html'), { search: 'quick=1' })
+  void ready
+    .then(() => {
+      if (!window.isDestroyed()) window.show()
+    })
+    .catch(() => {})
 }
 
 /** The tray icon that keeps Hermes (and its daemon agents) alive in the background. */
@@ -343,8 +407,77 @@ function keepAwake(needed: boolean): void {
   }
 }
 
-// Two copies would overwrite each other's files, so a second launch focuses the first.
-if (app.requestSingleInstanceLock()) {
+/** One headless prompt (`hermes run "…"`), answered in the terminal. Approvals are granted and printed. */
+async function runCli(command: Extract<CliCommand, { kind: 'run' }>): Promise<void> {
+  const dataDir = path.join(app.getPath('userData'), 'data')
+  const store = new ChatStore(dataDir)
+  const model = store.settings.model
+  if (!model) {
+    console.error('No model chosen yet — open Hermes once and connect a provider in Settings → Models.')
+    app.exit(1)
+    return
+  }
+  const cliChat = new ChatService(
+    store,
+    new CredentialStore(dataDir, safeStorage),
+    () => {},
+    systemFetch,
+    new ElectronBrowserDriver(),
+    new ElectronScreenDriver(),
+    new ElectronDesktopDriver(),
+    new AuditLog(dataDir),
+  )
+  try {
+    const id = await cliChat.send(
+      {
+        text: command.prompt,
+        model,
+        mode: command.mode ?? store.settings.mode,
+        workspace: command.folder ?? process.cwd(),
+      },
+      'desktop',
+    )
+    const deadline = Date.now() + 30 * 60_000
+    while (Date.now() < deadline) {
+      const conversation = store.get(id)
+      if (!conversation) break
+      // No one is at a keyboard to approve: grant each waiting step, loudly.
+      const last = conversation.messages.at(-1)
+      for (const step of last?.steps ?? []) {
+        if (step.status === 'waiting') {
+          console.error(`[approved] ${step.name}${step.path ? ` — ${step.path}` : ''}`)
+          await cliChat.approveStep(id, step.id, true)
+        }
+      }
+      if (!conversation.busy) break
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+    const last = [...(store.get(id)?.messages ?? [])].reverse().find((entry) => entry.role === 'assistant')
+    if (last?.error) {
+      console.error(last.error)
+      app.exit(1)
+      return
+    }
+    if (last) console.log(last.content)
+    app.exit(last ? 0 : 1)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    app.exit(1)
+  } finally {
+    cliChat.shutdown()
+  }
+}
+
+const cli = parseCliArgs(process.argv.slice(1))
+if (cli?.kind === 'version') {
+  console.log(app.getVersion())
+  app.exit(0)
+} else if (cli?.kind === 'help') {
+  console.log(CLI_HELP)
+  app.exit(0)
+} else if (cli?.kind === 'run') {
+  void app.whenReady().then(() => runCli(cli))
+} else if (app.requestSingleInstanceLock()) {
   app.setAppUserModelId('com.hermes.alternative')
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit()
