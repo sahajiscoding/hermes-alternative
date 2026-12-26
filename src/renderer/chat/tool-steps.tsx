@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bot, Brain, Camera, Check, ChevronRight, Eye, FileText, Files, FolderOpen, Globe, Keyboard, ListTodo, MousePointerClick, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
+import { Bot, Brain, Camera, Check, ChevronRight, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
 import { lineDiff, onlyChanges } from '../lib/diff'
 import { cn } from '../lib/utils'
@@ -68,6 +68,9 @@ const ICONS: Record<string, typeof FileText> = {
   browser_type: Keyboard,
   browser_screenshot: Camera,
   browser_close: X,
+  app_screenshot: Camera,
+  create_image: ImagePlus,
+  web_search: Earth,
 }
 
 const VERBS: Record<string, string> = {
@@ -89,6 +92,9 @@ const VERBS: Record<string, string> = {
   browser_type: 'Typed into',
   browser_screenshot: 'Screenshotted',
   browser_close: 'Closed',
+  app_screenshot: 'Looked at',
+  create_image: 'Made an image',
+  web_search: 'Searched the web for',
 }
 
 /** The files a reply touched, and any change still waiting for an answer. */
@@ -127,7 +133,7 @@ function Step({
   const [open, setOpen] = useState(step.status === 'waiting')
   const Icon = ICONS[step.name] ?? FileText
   const name = step.path ?? (typeof step.input.path === 'string' ? step.input.path : undefined)
-  const waiting = step.status === 'waiting' && PERMISSION_NAMES.has(step.name)
+  const waiting = step.status === 'waiting' && (PERMISSION_NAMES.has(step.name) || step.needsApproval === true)
   const label =
     step.name === 'search_files'
       ? `Searched for “${String(step.input.query ?? '')}”`
@@ -149,6 +155,14 @@ function Step({
                       ? 'Took a screenshot of the browser'
                       : step.name === 'browser_close'
                         ? 'Closed the browser window'
+                        : step.name === 'app_screenshot'
+                          ? `Looked at ${String(step.input.target ?? 'the screen')}`
+                          : step.name === 'create_image'
+                            ? `“${String(step.input.prompt ?? '')}”`
+                            : step.name === 'web_search'
+                              ? `“${String(step.input.query ?? '')}”`
+                              : step.name.startsWith('mcp_')
+                                ? step.name.replace(/^mcp_/, '').replace(/_/g, ' ')
                         : `${VERBS[step.name] ?? step.name} ${name ?? 'the folder'}`
 
   return (
@@ -169,7 +183,13 @@ function Step({
           {step.status === 'rejected'
             ? step.name === 'run_command'
               ? 'Didn’t run: '
-              : step.name.startsWith('browser_') || step.name === 'delegate' || step.name === 'web_fetch'
+              : step.name.startsWith('browser_') ||
+                  step.name === 'delegate' ||
+                  step.name === 'web_fetch' ||
+                  step.name === 'web_search' ||
+                  step.name === 'app_screenshot' ||
+                  step.name === 'create_image' ||
+                  step.name.startsWith('mcp_')
                 ? 'Not done: '
                 : 'Not changed: '
             : ''}
@@ -248,6 +268,9 @@ const PERMISSION_NAMES = new Set([
   'browser_type',
   'browser_screenshot',
   'browser_close',
+  'app_screenshot',
+  'create_image',
+  'web_search',
 ])
 
 /** The words for asking before a step happens, by what kind of step it is. */
@@ -257,6 +280,12 @@ function approvalWords(step: ToolStep): { question: string; yes: string; no: str
   if (step.name.startsWith('browser_'))
     return { question: 'Let Hermes do this in its browser window?', yes: 'Allow it', no: 'Don’t allow it' }
   if (step.name === 'web_fetch') return { question: 'Fetch this page?', yes: 'Fetch it', no: 'Don’t fetch it' }
+  if (step.name === 'web_search') return { question: 'Search the web for this?', yes: 'Search', no: 'Don’t search' }
+  if (step.name === 'app_screenshot')
+    return { question: 'Let Hermes look at your screen?', yes: 'Show it', no: 'Don’t show it' }
+  if (step.name === 'create_image') return { question: 'Generate this image?', yes: 'Make it', no: 'Don’t make it' }
+  if (step.name.startsWith('mcp_'))
+    return { question: 'Let Hermes use this tool server?', yes: 'Allow it', no: 'Don’t allow it' }
   return { question: 'Let this change be made?', yes: 'Make the change', no: 'Don’t change it' }
 }
 

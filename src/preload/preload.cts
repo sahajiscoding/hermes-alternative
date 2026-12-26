@@ -45,7 +45,11 @@ const methods = [
   'listWorkspaceSkills',
   'folderDiff',
   'saveTextFile',
+  'exportAllChats',
+  'importChats',
+  'setWebSearchKey',
   'setPlan',
+  'forkConversation',
 ]
 
 contextBridge.exposeInMainWorld('hermes', {

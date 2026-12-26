@@ -7,7 +7,7 @@ import { createApi, eventForPhone } from './api.js'
 import { CredentialStore } from './chat/credentials.js'
 import type { Fetch } from './chat/providers.js'
 import { ChatService } from './chat/service.js'
-import { ElectronBrowserDriver } from './chat/browser.js'
+import { ElectronBrowserDriver, ElectronScreenDriver } from './chat/browser.js'
 import { TaskRunner } from './chat/tasks.js'
 import { ChatStore } from './chat/store.js'
 import { PhoneServer } from './phone/server.js'
@@ -42,7 +42,7 @@ function start(): void {
     keepAwake(chat.busy || phone.connected)
   }
 
-  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver())
+  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver(), new ElectronScreenDriver())
   const push = new PushService(dataDir)
   // Scheduled tasks: each due one starts a chat by itself; replies ping the user as usual.
   const tasks = new TaskRunner({
@@ -79,7 +79,7 @@ function start(): void {
     call: (method, args) => api.fromPhone(method, args),
     onChange: (state) => emit({ type: 'phone', phone: state }),
   })
-  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile })
+  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile, openTextFile })
 
   async function onSettings(settings: Settings, patch: Partial<Settings>): Promise<void> {
     if (patch.theme) nativeTheme.themeSource = settings.theme
@@ -138,11 +138,22 @@ async function saveTextFile(name: string, content: string): Promise<boolean> {
   const result = await dialog.showSaveDialog(mainWindow ?? undefined!, {
     title: 'Save chat as Markdown',
     defaultPath: name,
-    filters: [{ name: 'Markdown text', extensions: ['md', 'txt'] }],
+    filters: [{ name: 'Text files', extensions: ['md', 'txt', 'json'] }],
   })
   if (result.canceled || !result.filePath) return false
   await fs.promises.writeFile(result.filePath, content, 'utf8')
   return true
+}
+
+async function openTextFile(): Promise<string | null> {
+  const result = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+    title: 'Choose a Hermes chat backup',
+    filters: [{ name: 'Chat backup', extensions: ['json'] }],
+    properties: ['openFile'],
+  })
+  const file = result.canceled ? undefined : result.filePaths[0]
+  if (!file) return null
+  return fs.promises.readFile(file, 'utf8')
 }
 
 async function createWindow(): Promise<void> {  const window = new BrowserWindow({

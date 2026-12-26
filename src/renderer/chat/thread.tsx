@@ -22,12 +22,14 @@ interface Props {
   onSaveFiles?: (files: ArtifactFile[]) => void
   /** Folds older turns into a summary. Desktop only; absent on phones. */
   onCompact?: () => void
+  /** Branch a copy of this chat ending at the given message. */
+  onFork?: (messageId: string) => void
   /** Per-model price overrides, for the chat's estimated spend. */
   pricing?: Record<string, PricePer1M>
 }
 
 /** Mount with the conversation id as `key`, so each one starts at its newest message. */
-export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles, onCompact, pricing }: Props) {
+export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles, onCompact, onFork, pricing }: Props) {
   const { messages, busy } = conversation
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -129,7 +131,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
           {messages.map((message, index) => {
             const last = index === messages.length - 1
             return message.role === 'user' ? (
-              <UserMessage key={message.id} message={message} fresh={message.createdAt > openedAt} canEdit={!busy} onEdit={onEdit} />
+              <UserMessage key={message.id} message={message} fresh={message.createdAt > openedAt} canEdit={!busy} onEdit={onEdit} onFork={!busy ? onFork : undefined} />
             ) : (
               <AssistantMessage
                 key={message.id}
@@ -140,6 +142,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
                 showThinking={showThinking}
                 canApprove={canApprove}
                 onRetry={last && !busy ? onRetry : undefined}
+                onFork={!busy && onFork ? () => onFork(message.id) : undefined}
                 onApprove={onApprove}
                 onUndo={onUndo}
                 onSaveFiles={busy ? undefined : onSaveFiles}

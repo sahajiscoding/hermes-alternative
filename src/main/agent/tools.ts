@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { ChatError, type ToolDefinition } from '../chat/providers.js'
+import type { SearchProvider } from '../../shared/types.js'
 import { MEMORY_PATH, SKILLS_DIR, skillSlug, type Change, type Workspace } from './workspace.js'
 
 /**
@@ -212,6 +213,43 @@ export const TOOLS: ToolDefinition[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
+    name: 'app_screenshot',
+    description:
+      'Look at the user’s screen, or at one open window by part of its title (for example "Visual Studio Code"), as an image. Use it to see another app the user has open, then drive that app with run_command (launching it, or scripting it with PowerShell/SendKeys) — the user approves both. The user approves the screenshot first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Part of a window’s title to capture. Leave out for the whole screen.' },
+      },
+    },
+  },
+  {
+    name: 'create_image',
+    description:
+      'Generate an image from a text prompt and show it to the user. Uses the connected OpenAI-compatible provider’s image endpoint (an optional model override may be given). The user approves first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'What the image should show, in detail.' },
+        model: { type: 'string', description: 'Image model to use, when the default doesn’t fit. Leave out normally.' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'web_search',
+    description:
+      'Search the web and return the top results (titles, addresses, snippets). Use it to find pages, then web_fetch or the browser to read them. Needs a Brave or Tavily key in Settings; the user approves each search.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to search for.' },
+        count: { type: 'number', description: 'How many results. Leave out for a handful.' },
+      },
+      required: ['query'],
+    },
+  },
+  {
     name: 'browser_close',
     description: 'Close the Hermes browser window. The user approves first.',
     parameters: { type: 'object', properties: {} },
@@ -239,6 +277,9 @@ export const PERMISSION_TOOLS = new Set([
   'browser_type',
   'browser_screenshot',
   'browser_close',
+  'app_screenshot',
+  'create_image',
+  'web_search',
 ])
 
 export interface ToolOutcome extends Partial<Change> {
@@ -252,12 +293,19 @@ interface Todo {
 }
 
 /** Runs one tool. Throws a ChatError whose message the model and the user can both read. */
+export interface RunToolDeps {
+  /** Web search setup, when the user has saved a key. */
+  search?: { provider: SearchProvider; key: string }
+  fetchFn?: typeof fetch
+}
+
 export async function runTool(
   workspace: Workspace,
   name: string,
   input: Record<string, unknown>,
   signal?: AbortSignal,
   onOutput?: (outputSoFar: string) => void,
+  deps?: RunToolDeps,
 ): Promise<ToolOutcome> {
   if (name === 'list_files') {
     const entries = workspace.list(input.path)
@@ -296,6 +344,10 @@ export async function runTool(
 
   if (name === 'web_fetch') {
     return { result: await fetchPageText(need(input.url, 'url')) }
+  }
+
+  if (name === 'web_search') {
+    return { result: await searchWeb(need(input.query, 'query'), input.count, deps) }
   }
 
   if (name === 'write_file') {
@@ -492,4 +544,54 @@ function htmlToText(html: string): string {
     .map((line) => line.replace(/[ \t]+/g, ' ').trim())
     .filter(Boolean)
     .join('\n')
+}
+
+/** Brave or Tavily, whichever the user set up. Results come back as a readable list. */
+async function searchWeb(query: string, countInput: unknown, deps?: RunToolDeps): Promise<string> {
+  const search = deps?.search
+  if (!search?.key) {
+    throw new ChatError(
+      'Web search isn’t set up yet. The user can add a Brave or Tavily API key under Settings → General.',
+    )
+  }
+  const doFetch = deps?.fetchFn ?? fetch
+  const count = Math.min(10, Math.max(1, Math.floor(typeof countInput === 'number' && countInput > 0 ? countInput : 5)))
+  try {
+    if (search.provider === 'tavily') {
+      const response = await doFetch('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ api_key: search.key, query, max_results: count, include_answer: true }),
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (!response.ok) throw new ChatError(`Web search answered ${response.status}. Check the key under Settings → General.`)
+      const data = (await response.json()) as {
+        answer?: string
+        results?: { title?: string; url?: string; content?: string }[]
+      }
+      const lines = (data.results ?? []).map(
+        (result, index) =>
+          `${index + 1}. ${result.title ?? '(untitled)'}\n   ${result.url ?? ''}${result.content ? `\n   ${result.content.trim().slice(0, 300)}` : ''}`,
+      )
+      const body = [data.answer?.trim() ? `Answer: ${data.answer.trim()}` : '', ...lines].filter(Boolean).join('\n')
+      return `Web results for “${query}”:\n\n${body || '(no results)'}`.slice(0, 24_000)
+    }
+    const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${count}`
+    const response = await doFetch(url, {
+      headers: { 'x-subscription-token': search.key, accept: 'application/json' },
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (!response.ok) throw new ChatError(`Web search answered ${response.status}. Check the key under Settings → General.`)
+    const data = (await response.json()) as {
+      web?: { results?: { title?: string; url?: string; description?: string }[] }
+    }
+    const lines = (data.web?.results ?? []).map(
+      (result, index) =>
+        `${index + 1}. ${result.title ?? '(untitled)'}\n   ${result.url ?? ''}${result.description ? `\n   ${result.description.trim().slice(0, 300)}` : ''}`,
+    )
+    return `Web results for “${query}”:\n\n${lines.join('\n') || '(no results)'}`.slice(0, 24_000)
+  } catch (error) {
+    if (error instanceof ChatError) throw error
+    throw new ChatError(`Web search failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
 }

@@ -24,10 +24,12 @@ interface Parts {
   pickFolder?: () => Promise<string | null>
   /** Asks where to save a text file and writes it, for `/export`. Same reason as above. */
   saveTextFile?: (name: string, content: string) => Promise<boolean>
+  /** Asks for a text file and reads it, for chat backup import. Same reason as above. */
+  openTextFile?: () => Promise<string | null>
 }
 
 /** Builds the calls the desktop window and paired phones are allowed to make. */
-export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile }: Parts) {
+export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile, openTextFile }: Parts) {
   const chooseFolder = pickFolder ?? (async () => null)
   const writeTextFile =
     saveTextFile ??
@@ -57,6 +59,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     deleteConversation: (id) => chat.deleteConversation(id),
     approveStep: (...args) => chat.approveStep(...args),
     setPlan: (...args) => chat.setPlan(...args),
+    forkConversation: (...args) => chat.forkConversation(...args),
   }
 
   const desktopApi: DesktopApi = {
@@ -81,6 +84,13 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     listWorkspaceSkills: async (...args) => chat.listWorkspaceSkills(...args),
     folderDiff: async (...args) => chat.folderDiff(...args),
     saveTextFile: (...args) => writeTextFile(...args),
+    exportAllChats: async (...args) => chat.exportAllChats(...args),
+    importChats: async () => {
+      if (!openTextFile) throw new Error('Opening files is only available inside the Hermes desktop app.')
+      const text = await openTextFile()
+      return text === null ? 0 : chat.importChatsFrom(text)
+    },
+    setWebSearchKey: async (...args) => chat.setWebSearchKey(...args),
   }
 
   // Phones talk plain HTTP on the local network, so they only get what the chat needs.
@@ -131,7 +141,7 @@ const providerForPhone = ({ id, name, needs, connected, models }: ProviderState)
   models,
 })
 
-const settingsForPhone = (settings: Settings): Settings => ({ ...settings, instructions: '', workspace: null, autoApprove: false })
+const settingsForPhone = (settings: Settings): Settings => ({ ...settings, instructions: '', workspace: null, autoApprove: false, mcpServers: undefined })
 
 /** A phone sees what was said, never where on this PC it was said about. */
 const forPhoneConversation = (conversation: Conversation): Conversation => ({ ...conversation, workspace: null })

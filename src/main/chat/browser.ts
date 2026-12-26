@@ -1,5 +1,8 @@
-import { BrowserWindow } from 'electron'
+import fs from 'node:fs'
+import path from 'node:path'
+import { BrowserWindow, desktopCapturer } from 'electron'
 import { ChatError } from './providers.js'
+import { sanitizeDownloadName } from './download-name.js'
 
 /**.
  * What the browser tools need from a browser. The Electron implementation
@@ -14,6 +17,13 @@ export interface BrowserDriver {
   type(target: string, text: string, submit: boolean): Promise<string>
   screenshot(): Promise<string>
   close(): Promise<string>
+  /** Where downloads go (already inside the chat's folder). Null blocks them. */
+  setDownloadFolder(folder: string | null): void
+}
+
+/** Eyes on the user's own windows and screens, for app_screenshot. */
+export interface ScreenDriver {
+  screenshot(target?: string): Promise<{ label: string; image: string }>
 }
 
 interface PageTarget {
@@ -41,6 +51,13 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 export class ElectronBrowserDriver implements BrowserDriver {
   private window: BrowserWindow | null = null
   private targets: string[] = []
+  private downloadFolder: string | null = null
+  /** Download outcomes since the last snapshot, reported to the model there. */
+  private downloadNotes: string[] = []
+
+  setDownloadFolder(folder: string | null): void {
+    this.downloadFolder = folder
+  }
 
   async open(rawUrl: string): Promise<string> {
     let url: URL
@@ -70,6 +87,8 @@ export class ElectronBrowserDriver implements BrowserDriver {
       })
       .join('\n')
     const text = page.text.trim().slice(0, 9_000)
+    const downloads = this.downloadNotes.splice(0)
+    const downloadLines = downloads.length ? `\nDownloads: ${downloads.join('; ')}` : ''
     return [
       `${page.title || 'Untitled page'}`,
       page.url,
@@ -77,6 +96,7 @@ export class ElectronBrowserDriver implements BrowserDriver {
       text || '(no readable text on this page)',
       '',
       lines ? `Things you can use:\n${lines}` : 'Nothing clickable was found on this page.',
+      downloadLines,
     ].join('\n')
   }
 
@@ -170,7 +190,28 @@ export class ElectronBrowserDriver implements BrowserDriver {
     win.webContents.on('will-navigate', (event, url) => {
       if (!/^https?:/i.test(url)) event.preventDefault()
     })
-    win.webContents.session.on('will-download', (event) => event.preventDefault())
+    win.webContents.session.on('will-download', (event, item) => {
+      const folder = this.downloadFolder
+      if (!folder) {
+        event.preventDefault()
+        this.downloadNotes.push('a download was blocked because this chat has no folder to put it in')
+        return
+      }
+      try {
+        fs.mkdirSync(folder, { recursive: true })
+        const savePath = uniquePath(folder, sanitizeDownloadName(item.getFilename()))
+        item.setSavePath(savePath)
+        const shown = `.hermes/downloads/${path.basename(savePath)}`
+        item.on('done', (_doneEvent, state) => {
+          this.downloadNotes.push(
+            state === 'completed' ? `saved ${shown} in the chat's folder` : `a download (${shown}) did not finish: ${state}`,
+          )
+        })
+      } catch {
+        event.preventDefault()
+        this.downloadNotes.push('a download could not be saved in the folder')
+      }
+    })
     win.on('closed', () => {
       if (this.window === win) this.window = null
     })
@@ -292,3 +333,42 @@ const SNAPSHOT_JS = `(() => {
     targets,
   }
 })()`
+
+function uniquePath(folder: string, name: string): string {
+  const ext = path.extname(name)
+  const stem = ext ? name.slice(0, -ext.length) : name
+  let candidate = path.join(folder, name)
+  for (let n = 1; fs.existsSync(candidate); n++) candidate = path.join(folder, `${stem} (${n})${ext}`)
+  return candidate
+}
+
+/**
+ * The user's own screen (or one window by title), as a bounded JPEG. This is
+ * seeing only — acting on other apps goes through approved run_command, so
+ * the approval the user gave a screenshot is the whole consent to look.
+ */
+export class ElectronScreenDriver implements ScreenDriver {
+  async screenshot(target?: string): Promise<{ label: string; image: string }> {
+    const sources = await desktopCapturer.getSources({
+      types: ['window', 'screen'],
+      thumbnailSize: { width: 1280, height: 1280 },
+      fetchWindowIcons: false,
+    })
+    if (!sources.length) throw new ChatError('No windows or screens could be captured.')
+    const wanted = target?.trim().toLowerCase()
+    const source = wanted
+      ? sources.find((entry) => entry.name.toLowerCase().includes(wanted))
+      : (sources.find((entry) => entry.id.startsWith('screen:')) ?? sources[0])
+    if (!source) {
+      const open = sources.map((entry) => entry.name).slice(0, 12).join(', ')
+      throw new ChatError(`No open window matches “${target}”. Windows that can be captured: ${open}.`)
+    }
+    if (source.thumbnail.isEmpty()) {
+      throw new ChatError(`“${source.name}” could not be captured — it may be minimised or off-screen.`)
+    }
+    return {
+      label: source.name,
+      image: `data:image/jpeg;base64,${source.thumbnail.toJPEG(65).toString('base64')}`,
+    }
+  }
+}

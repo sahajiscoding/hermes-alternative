@@ -223,6 +223,20 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     )
   }, [conversation, desktop, onError, openId, run])
 
+  const forkFrom = useCallback(
+    (messageId: string) => {
+      if (!openId) return
+      const from = openId
+      void run(
+        (async () => {
+          const id = await client.forkConversation(from, messageId)
+          setOpenId(id)
+        })(),
+      )
+    },
+    [client, openId, run],
+  )
+
   if (!app) {
     return problem ? (
       <div className="grid h-dvh place-items-center p-6">
@@ -490,6 +504,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 onUndo={desktop ? onUndo : undefined}
                 onSaveFiles={desktop ? onSaveFiles : undefined}
                 onCompact={onCompact}
+                onFork={forkFrom}
                 pricing={app.settings.modelPricing}
               />
             ) : (
