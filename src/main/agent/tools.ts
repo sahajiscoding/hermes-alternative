@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { ChatError, type ToolDefinition } from '../chat/providers.js'
 import type { SearchProvider } from '../../shared/types.js'
+import type { DesktopDriver } from '../chat/desktop.js'
 import { MEMORY_PATH, SKILLS_DIR, skillSlug, type Change, type Workspace } from './workspace.js'
 
 /**
@@ -250,6 +251,95 @@ export const TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: 'desktop_launch',
+    description:
+      'Open an app on the user’s PC by name (for example "blender", "notepad", "code") or by full path, and return the controls of its window. The user approves first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        app: { type: 'string', description: 'App name or full path to the executable.' },
+      },
+      required: ['app'],
+    },
+  },
+  {
+    name: 'desktop_snapshot',
+    description:
+      'List the numbered controls (buttons, fields, menus…) of the focused window, or of the window whose title contains target. Use this before desktop_click/desktop_type, like browser_snapshot. Areas with no controls (3D viewports, canvases) won’t appear — screenshot those instead.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Part of a window’s title. Leave out for the focused window.' },
+      },
+    },
+  },
+  {
+    name: 'desktop_click',
+    description:
+      'Click a control by its number from the last desktop_snapshot. Returns a fresh snapshot of the window afterwards.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'The number in brackets, e.g. "3".' },
+      },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'desktop_type',
+    description:
+      'Put text into a control by its number from the last desktop_snapshot (sets its value, or clicks and types). submit presses Enter after.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'The number in brackets, e.g. "3".' },
+        text: { type: 'string', description: 'What to put in the control.' },
+        submit: { type: 'boolean', description: 'Press Enter afterwards.' },
+      },
+      required: ['target', 'text'],
+    },
+  },
+  {
+    name: 'desktop_hotkey',
+    description:
+      'Press a key combination in the focused app, like "ctrl+s", "alt+tab", "enter", "f5" or "ctrl+shift+t". This is how viewport apps are driven — Blender shortcuts, address-bar focus, and so on.',
+    parameters: {
+      type: 'object',
+      properties: {
+        keys: { type: 'string', description: 'Keys joined with +, e.g. "ctrl+s".' },
+      },
+      required: ['keys'],
+    },
+  },
+  {
+    name: 'desktop_click_xy',
+    description:
+      'Click the screen at normalized coordinates (0–1000 across the main display), for places desktop_snapshot can’t reach — a Blender viewport, a canvas, a game. Look first with app_screenshot, then click by sight.',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: '0 (left) to 1000 (right).' },
+        y: { type: 'number', description: '0 (top) to 1000 (bottom).' },
+      },
+      required: ['x', 'y'],
+    },
+  },
+  {
+    name: 'desktop_scroll',
+    description:
+      'Scroll the mouse wheel up or down, at the center of the screen or at normalized coordinates. Handy for long documents and timelines.',
+    parameters: {
+      type: 'object',
+      properties: {
+        direction: { type: 'string', enum: ['up', 'down'] },
+        amount: { type: 'number', description: 'Wheel notches. Leave out for a few.' },
+        x: { type: 'number', description: 'Optional 0–1000 across the screen.' },
+        y: { type: 'number', description: 'Optional 0–1000 down the screen.' },
+      },
+      required: ['direction'],
+    },
+  },
+  {
     name: 'browser_close',
     description: 'Close the Hermes browser window. The user approves first.',
     parameters: { type: 'object', properties: {} },
@@ -280,6 +370,13 @@ export const PERMISSION_TOOLS = new Set([
   'app_screenshot',
   'create_image',
   'web_search',
+  'desktop_launch',
+  'desktop_snapshot',
+  'desktop_click',
+  'desktop_type',
+  'desktop_hotkey',
+  'desktop_click_xy',
+  'desktop_scroll',
 ])
 
 export interface ToolOutcome extends Partial<Change> {
@@ -297,6 +394,8 @@ export interface RunToolDeps {
   /** Web search setup, when the user has saved a key. */
   search?: { provider: SearchProvider; key: string }
   fetchFn?: typeof fetch
+  /** Native app control for desktop_* tools, when this build has it. */
+  desktop?: DesktopDriver
 }
 
 export async function runTool(
@@ -348,6 +447,34 @@ export async function runTool(
 
   if (name === 'web_search') {
     return { result: await searchWeb(need(input.query, 'query'), input.count, deps) }
+  }
+
+  if (name.startsWith('desktop_')) {
+    const desktop = deps?.desktop
+    if (!desktop) throw new ChatError('Controlling apps directly is not available in this build.')
+    if (name === 'desktop_launch') return { result: await desktop.launch(need(input.app, 'app')) }
+    if (name === 'desktop_snapshot') {
+      return { result: await desktop.snapshot(typeof input.target === 'string' && input.target.trim() ? input.target : undefined) }
+    }
+    if (name === 'desktop_click') return { result: await desktop.click(need(input.target, 'target')) }
+    if (name === 'desktop_type') {
+      return { result: await desktop.type(need(input.target, 'target'), need(input.text, 'text'), input.submit === true) }
+    }
+    if (name === 'desktop_hotkey') return { result: await desktop.hotkey(need(input.keys, 'keys')) }
+    if (name === 'desktop_click_xy') {
+      return { result: await desktop.clickXY(numberOr(input.x, 'x'), numberOr(input.y, 'y')) }
+    }
+    if (name === 'desktop_scroll') {
+      return {
+        result: await desktop.scroll(
+          input.direction === 'up' ? 'up' : 'down',
+          typeof input.amount === 'number' ? input.amount : 3,
+          typeof input.x === 'number' ? input.x : undefined,
+          typeof input.y === 'number' ? input.y : undefined,
+        ),
+      }
+    }
+    throw new ChatError(`There’s no tool called “${name}”.`)
   }
 
   if (name === 'write_file') {
@@ -464,6 +591,14 @@ function readTodos(value: unknown): Todo[] {
 function timeoutOf(value: unknown): number {
   const seconds = typeof value === 'number' && Number.isFinite(value) ? value : DEFAULT_TIMEOUT_S
   return Math.min(Math.max(seconds, 1), MAX_TIMEOUT_S)
+}
+
+/** A numeric tool argument, or a plain-spoken refusal the model can act on. */
+function numberOr(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new ChatError(`“${name}” needs to be a number.`)
+  }
+  return value
 }
 
 function need(value: unknown, name: string): string {

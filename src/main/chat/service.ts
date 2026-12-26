@@ -23,6 +23,7 @@ import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targe
 import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
 import type { BrowserDriver, ScreenDriver } from './browser.js'
+import type { DesktopDriver } from './desktop.js'
 import { McpManager } from './mcp.js'
 import {
   ChatError,
@@ -75,6 +76,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     private readonly browser: BrowserDriver | null = null,
     /** Sees the user's own windows/screens for app_screenshot. Same absent-in-tests rule. */
     private readonly screen: ScreenDriver | null = null,
+    /** Controls the user's own apps natively for desktop_* tools. Same absent-in-tests rule. */
+    private readonly desktop: DesktopDriver | null = null,
   ) {}
 
   /** Configured MCP tool servers, started lazily on the first reply that can use them. */
@@ -870,7 +873,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         announced = now
         step.result = `$ ${String(call.input.command ?? '')}\n${output}`
         this.announce(conversation)
-      }, { search: this.searchSetup(), fetchFn: this.fetcher })
+      }, { search: this.searchSetup(), fetchFn: this.fetcher, desktop: this.desktop ?? undefined })
       step.status = 'done'
       step.result = outcome.result
       if (outcome.path !== undefined) step.path = outcome.path
