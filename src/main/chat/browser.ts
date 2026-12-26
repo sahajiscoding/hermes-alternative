@@ -17,6 +17,8 @@ export interface BrowserDriver {
   type(target: string, text: string, submit: boolean): Promise<string>
   screenshot(): Promise<string>
   close(): Promise<string>
+  /** Shows or hides the browser window so the user can watch the agent browse. */
+  setVisible(show: boolean): void
   /** Where downloads go (already inside the chat's folder). Null blocks them. */
   setDownloadFolder(folder: string | null): void
 }
@@ -217,6 +219,16 @@ export class ElectronBrowserDriver implements BrowserDriver {
     })
     this.window = win
     return win
+  }
+
+  setVisible(show: boolean): void {
+    if (show) {
+      const win = this.ensureWindow()
+      win.show()
+      win.focus()
+    } else if (this.window && !this.window.isDestroyed()) {
+      this.window.hide()
+    }
   }
 
   private requireWindow(): BrowserWindow {

@@ -44,6 +44,9 @@ function start(): void {
       registerSnipHotkey()
     }
     mainWindow?.webContents.send('hermes:event', event)
+    for (const win of chatWindows.values()) {
+      if (!win.isDestroyed()) win.webContents.send('hermes:event', event)
+    }
     const phoneEvent = eventForPhone(event)
     if (phoneEvent) phone.broadcast(phoneEvent)
     keepAwake(chat.busy || phone.connected)
@@ -114,7 +117,7 @@ function start(): void {
     call: (method, args) => api.fromPhone(method, args),
     onChange: (state) => emit({ type: 'phone', phone: state }),
   })
-  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf, finishSnip })
+  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf, finishSnip, prepareSnip, openChatWindow })
 
   async function onSettings(settings: Settings, patch: Partial<Settings>): Promise<void> {
     if (patch.theme) nativeTheme.themeSource = settings.theme
@@ -278,10 +281,58 @@ function toggleQuickWindow(): void {
     .catch(() => {})
 }
 
+const chatWindows = new Map<string, BrowserWindow>()
 let snipWindow: BrowserWindow | null = null
 let registeredSnipHotkey = ''
 /** Set by start(): lets module-level helpers emit app events (snip → open the new chat). */
 let emitEvent: ((event: AppEvent) => void) | null = null
+
+/** Opens a conversation in its own window (or focuses the one already open). */
+function openChatWindow(conversationId: string): void {
+  const existing = chatWindows.get(conversationId)
+  if (existing && !existing.isDestroyed()) {
+    existing.show()
+    existing.focus()
+    return
+  }
+  const window = new BrowserWindow({
+    width: 980,
+    height: 760,
+    minWidth: 640,
+    minHeight: 480,
+    backgroundColor: titleBar().color,
+    title: 'Hermes',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: titleBar(),
+    webPreferences: {
+      preload: path.join(import.meta.dirname, '../preload/preload.cjs'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  chatWindows.set(conversationId, window)
+  window.on('closed', () => {
+    if (chatWindows.get(conversationId) === window) chatWindows.delete(conversationId)
+  })
+  const openOutside = (url: string) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+  }
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    openOutside(url)
+    return { action: 'deny' }
+  })
+  window.webContents.on('will-navigate', (event, url) => {
+    if (url === window.webContents.getURL()) return
+    event.preventDefault()
+    openOutside(url)
+  })
+  const devServer = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL
+  const ready = devServer
+    ? window.loadURL(`${devServer}${devServer.includes('?') ? '&' : '?'}chat=${encodeURIComponent(conversationId)}`)
+    : window.loadFile(path.join(rendererDir, 'index.html'), { search: `chat=${conversationId}` })
+  void ready.catch(() => {})
+}
 
 /** (Re)binds the snip hotkey from settings. */
 function registerSnipHotkey(): void {
@@ -341,34 +392,49 @@ function toggleSnipWindow(): void {
  * with the screenshot attached, and tells the main window to open it.
  * A null (or tiny) rectangle just closes the overlay.
  */
-async function finishSnip(rect: { x: number; y: number; width: number; height: number } | null): Promise<string | null> {
+/** Crops the primary screen to `rect` (CSS pixels) and returns the image as a data URL. */
+async function cropSnip(rect: { x: number; y: number; width: number; height: number }): Promise<string | null> {
+  const display = screen.getPrimaryDisplay()
+  const scale = display.scaleFactor || 1
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) },
+  })
+  const source = sources.find((entry) => entry.display_id === String(display.id)) ?? sources[0]
+  if (!source) return null
+  const shot = source.thumbnail
+  const ratioX = shot.getSize().width / display.size.width
+  const ratioY = shot.getSize().height / display.size.height
+  let image = shot.crop({
+    x: Math.max(0, Math.round(rect.x * ratioX)),
+    y: Math.max(0, Math.round(rect.y * ratioY)),
+    width: Math.max(1, Math.round(rect.width * ratioX)),
+    height: Math.max(1, Math.round(rect.height * ratioY)),
+  })
+  const { width, height } = image.getSize()
+  if (Math.max(width, height) > 1600) {
+    image = image.resize(width >= height ? { width: 1600 } : { height: 1600 })
+  }
+  return image.toDataURL()
+}
+
+async function prepareSnip(rect: { x: number; y: number; width: number; height: number }): Promise<string | null> {
+  if (!rect || rect.width < 8 || rect.height < 8) return null
+  try {
+    return await cropSnip(rect)
+  } catch (error) {
+    console.error('[main] Snip crop failed:', error)
+    return null
+  }
+}
+
+async function finishSnip(dataUrl: string | null): Promise<string | null> {
   const window = snipWindow
   snipWindow = null
   if (window && !window.isDestroyed()) window.close()
-  if (!rect || rect.width < 8 || rect.height < 8) return null
+  if (!dataUrl) return null
   try {
-    const display = screen.getPrimaryDisplay()
-    const scale = display.scaleFactor || 1
-    const sources = await desktopCapturer.getSources({
-      types: ['screen'],
-      thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) },
-    })
-    const source = sources.find((entry) => entry.display_id === String(display.id)) ?? sources[0]
-    if (!source) return null
-    const shot = source.thumbnail
-    const ratioX = shot.getSize().width / display.size.width
-    const ratioY = shot.getSize().height / display.size.height
-    let image = shot.crop({
-      x: Math.max(0, Math.round(rect.x * ratioX)),
-      y: Math.max(0, Math.round(rect.y * ratioY)),
-      width: Math.max(1, Math.round(rect.width * ratioX)),
-      height: Math.max(1, Math.round(rect.height * ratioY)),
-    })
-    const { width, height } = image.getSize()
-    if (Math.max(width, height) > 1600) {
-      image = image.resize(width >= height ? { width: 1600 } : { height: 1600 })
-    }
-    const id = chat.createChatWithAttachment(image.toDataURL(), 'screenshot.png')
+    const id = chat.createChatWithAttachment(dataUrl, 'screenshot.png')
     showWindow()
     emitEvent?.({ type: 'openConversation', id })
     return id

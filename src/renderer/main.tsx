@@ -19,10 +19,12 @@ localStorage.removeItem('hermes_byok_vault')
 
 const quick = new URLSearchParams(window.location.search).has('quick')
 const snip = new URLSearchParams(window.location.search).has('snip')
+const chatId = new URLSearchParams(window.location.search).get('chat')
 
 function Root() {
   if (snip && client) return <Snip />
   if (quick && client) return <QuickPrompt />
+  if (chatId && client) return <ChatApp client={client} startConversationId={chatId} />
   if (client) return <ChatApp client={client} />
   if (onPhone) return <PhoneApp />
   return <LandingPage />

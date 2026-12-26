@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronDown, PanelLeft, SquarePen } from 'lucide-react'
+import { ChevronDown, Eye, EyeOff, GitBranch, PanelLeft, SquarePen, Terminal } from 'lucide-react'
 import type { ChatMode, ConversationSummary } from '../../shared/types'
 import icon from '../assets/icon.svg'
 import { modeInfo } from '../lib/models'
@@ -16,10 +16,19 @@ interface Props {
   onSidebar: () => void
   onDrawer: () => void
   onNew: () => void
+  /** Terminal drawer toggle (desktop only; absent elsewhere). */
+  terminalOpen?: boolean
+  onTerminal?: () => void
+  /** Git panel toggle (desktop only; absent elsewhere). */
+  gitOpen?: boolean
+  onGit?: () => void
+  /** Watch-the-browser toggle (desktop only; absent elsewhere). */
+  watching?: boolean
+  onWatch?: () => void
 }
 
 /** Doubles as the title bar. On Windows the window buttons sit on its right, so it leaves room for them. */
-export function TopBar({ chat, mode, sidebar, actions, onSidebar, onDrawer, onNew }: Props) {
+export function TopBar({ chat, mode, sidebar, actions, onSidebar, onDrawer, onNew, terminalOpen, onTerminal, gitOpen, onGit, watching, onWatch }: Props) {
   const [renaming, setRenaming] = useState<string | null>(null)
   return (
     <header className="drag flex h-11 shrink-0 items-center pr-[calc(100vw-env(titlebar-area-width,100vw)+0.5rem)] pl-2 pointer-coarse:h-13">
@@ -68,6 +77,26 @@ export function TopBar({ chat, mode, sidebar, actions, onSidebar, onDrawer, onNe
       {chat && (
         <IconButton label="New chat" onClick={onNew} className={cn('no-drag', sidebar && 'md:hidden')}>
           <SquarePen />
+        </IconButton>
+      )}
+      {onTerminal && (
+        <IconButton label="Terminal drawer" aria-pressed={terminalOpen} onClick={onTerminal} className="no-drag">
+          <Terminal />
+        </IconButton>
+      )}
+      {onGit && (
+        <IconButton label="Git panel" aria-pressed={gitOpen} onClick={onGit} className="no-drag">
+          <GitBranch />
+        </IconButton>
+      )}
+      {onWatch && (
+        <IconButton
+          label={watching ? 'Hide the agent’s browser' : 'Watch the agent’s browser'}
+          aria-pressed={watching}
+          onClick={onWatch}
+          className="no-drag"
+        >
+          {watching ? <EyeOff /> : <Eye />}
         </IconButton>
       )}
     </header>

@@ -241,6 +241,61 @@ export interface MemoryEntry {
   id: string
   text: string
   createdAt: number
+  /** Embedding vector for semantic recall, when the provider offers embeddings. */
+  embedding?: number[]
+}
+
+/** One step of a chain: a prompt where {{input}} is filled with the previous step's reply. */
+export interface ChainStep {
+  id: string
+  label: string
+  prompt: string
+}
+
+/** A named sequence of prompts that run back to back in one chat. */
+export interface Chain {
+  id: string
+  name: string
+  steps: ChainStep[]
+}
+
+/** A chain run in progress on a conversation. */
+export interface ChainRunState {
+  chainId: string
+  /** Index of the step currently awaiting (or about to get) its reply. */
+  stepIndex: number
+  /** What the user typed when starting the run; feeds step one. */
+  input: string
+  /** Trimmed replies of finished steps, feeding the next step's {{input}}. */
+  outputs: string[]
+}
+
+/** One changed file in a workspace repo, from `git status`. */
+export interface GitFileChange {
+  path: string
+  staged: boolean
+  unstaged: boolean
+}
+
+/** The state of a git repo the Git panel shows. `isRepo: false` when the folder is not one. */
+export interface GitStatus {
+  isRepo: boolean
+  branch?: string
+  files: GitFileChange[]
+  ahead: number
+  behind: number
+}
+
+export interface GitLogEntry {
+  hash: string
+  subject: string
+}
+
+/** A live shell the terminal drawer can show. */
+export interface TerminalSessionInfo {
+  name: string
+  running: boolean
+  exitCode: number | null
 }
 
 /** A named bundle of defaults (folder, model, instructions) chats can belong to. */
@@ -312,6 +367,8 @@ export interface Conversation extends ConversationSummary {
   workspace?: string | null
   /** The test-and-fix loop, while it is running. */
   fixLoop?: FixLoopState
+  /** A chain run in progress on this chat, when one is running. */
+  chain?: ChainRunState
   /** Estimated USD ceiling for this chat. New replies stop once it is spent. */
   budgetUsd?: number
 }
@@ -381,6 +438,14 @@ export interface Settings {
   spendAlertsFired?: string[]
   /** Global hotkey that starts a screen snip. Electron accelerator syntax. */
   snipHotkey?: string
+  /** Saved prompt chains (multi-step pipelines), run from the composer. */
+  chains?: Chain[]
+  /** Interface scale factor (0.8–1.4); 1 is the default size. */
+  uiScale?: number
+  /** Recall memory facts by meaning (embeddings) instead of recency. Off falls back to the newest facts. */
+  memorySemantic?: boolean
+  /** Embedding model override for semantic memory/search; unset uses the provider default. */
+  embeddingModel?: string
 }
 
 export interface UpdateState {
@@ -487,6 +552,10 @@ export interface ChatApi {
   /** Caps this chat's estimated spend; null removes the cap. */
   setChatBudget(conversationId: string, usd: number | null): Promise<void>
   setConversationTags(conversationId: string, tags: string[]): Promise<void>
+  /** Starts a saved chain on a chat: each step's reply feeds the next step's {{input}}. */
+  startChain(conversationId: string, chainId: string, input: string): Promise<void>
+  /** Stops a running chain after the current reply. */
+  stopChain(conversationId: string): Promise<void>
 }
 
 /** Calls only the desktop window may make. */
@@ -543,16 +612,48 @@ export interface DesktopApi {
   stopFixLoop(conversationId: string): Promise<void>
   /** Pushes the daemon branch and opens a GitHub pull request. Resolves with the PR URL. */
   openDaemonPr(conversationId: string): Promise<string>
+  /** Crops the primary screen to `rect` (CSS pixels) and returns the image as a data URL for markup. The snip window stays open. */
+  prepareSnip(rect: { x: number; y: number; width: number; height: number }): Promise<string | null>
   /**
-   * Crops the primary screen to `rect` (CSS pixels), starts a chat with the
-   * screenshot attached, and resolves with its id. A null rect cancels.
+   * Starts a chat with a finished snip image (a data URL) attached and resolves
+   * with its id. A null image just closes the snip window.
    */
-  finishSnip(rect: { x: number; y: number; width: number; height: number } | null): Promise<string | null>
+  finishSnip(dataUrl: string | null): Promise<string | null>
   /**
    * Saves files out of a plain reply into a folder the user just picked —
    * the no-folder path: the chat builds, then asks where it belongs.
    */
   saveFiles(folder: string, files: ArtifactFile[]): Promise<string[]>
+  /** The git state of a workspace folder: branch, changed files, ahead/behind. */
+  gitStatus(folder: string): Promise<GitStatus>
+  /** One file's diff (staged or working tree) as text. */
+  gitDiff(folder: string, path: string, staged: boolean): Promise<string>
+  /** Recent commits, newest first. */
+  gitLog(folder: string): Promise<GitLogEntry[]>
+  /** Stages (or unstages, with false) files in a repo. */
+  gitStage(folder: string, paths: string[], staged: boolean): Promise<void>
+  /** Commits everything staged with a message. */
+  gitCommit(folder: string, message: string): Promise<void>
+  /** Pushes the current branch to its upstream. */
+  gitPush(folder: string): Promise<void>
+  /** The live terminal sessions (the agent's and the drawer's). */
+  terminalList(): Promise<TerminalSessionInfo[]>
+  /** Opens a shell in `cwd` (or the workspace default) and resolves with its info. */
+  terminalStart(cwd: string | null): Promise<TerminalSessionInfo>
+  /** Everything a session has printed so far. */
+  terminalRead(name: string): Promise<{ output: string; running: boolean; exitCode: number | null }>
+  /** Types into a live session. */
+  terminalWrite(name: string, data: string): Promise<void>
+  /** Ends a live session. */
+  terminalKill(name: string): Promise<void>
+  /** Shows (or hides) the agent's browser window so the user can watch it work. */
+  setBrowserVisible(show: boolean): Promise<void>
+  /** Opens a conversation in its own detached window (or focuses the existing one). */
+  openChatWindow(conversationId: string): Promise<void>
+  /** Publishes a chat as a private GitHub Gist (secrets redacted per settings) and resolves with its URL. */
+  shareConversationAsGist(conversationId: string): Promise<string>
+  /** Writes a code block from a reply into the chat's folder. Resolves with the written path. */
+  applyCodeBlock(conversationId: string, path: string, content: string): Promise<string>
   /** Folds the older turns of a long chat into a summary the model keeps working from. */
   compactConversation(conversationId: string): Promise<void>
   /** Paths inside a folder, for @-mentions in the composer. */
@@ -598,6 +699,8 @@ export const CHAT_METHODS = [
   'searchAllMessages',
   'setProject',
   'setChatBudget',
+  'startChain',
+  'stopChain',
 ] as const satisfies readonly (keyof ChatApi)[]
 
 export const DESKTOP_METHODS = [
@@ -645,6 +748,22 @@ export const DESKTOP_METHODS = [
   'stopFixLoop',
   'openDaemonPr',
   'finishSnip',
+  'prepareSnip',
+  'gitStatus',
+  'gitDiff',
+  'gitLog',
+  'gitStage',
+  'gitCommit',
+  'gitPush',
+  'terminalList',
+  'terminalStart',
+  'terminalRead',
+  'terminalWrite',
+  'terminalKill',
+  'setBrowserVisible',
+  'openChatWindow',
+  'shareConversationAsGist',
+  'applyCodeBlock',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

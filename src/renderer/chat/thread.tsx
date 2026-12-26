@@ -6,6 +6,7 @@ import type { Conversation, PricePer1M, ProviderState } from '../../shared/types
 import { modelName } from '../lib/models'
 import { Button } from '../ui'
 import { AssistantMessage, UserMessage } from './message'
+import type { ApplyCodeDraft } from './markdown'
 
 interface Props {
   conversation: Conversation
@@ -27,10 +28,12 @@ interface Props {
   onFork?: (messageId: string) => void
   /** Per-model price overrides, for the chat's estimated spend. */
   pricing?: Record<string, PricePer1M>
+  /** Offers “Apply” on code blocks. Desktop only; absent elsewhere. */
+  onApplyCode?: (draft: ApplyCodeDraft) => void
 }
 
 /** Mount with the conversation id as `key`, so each one starts at its newest message. */
-export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onUndoTurn, onSaveFiles, onCompact, onFork, pricing }: Props) {
+export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onUndoTurn, onSaveFiles, onCompact, onFork, onApplyCode, pricing }: Props) {
   const { messages, busy } = conversation
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -148,6 +151,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
                 onUndo={onUndo}
                 onUndoTurn={onUndoTurn}
                 onSaveFiles={busy ? undefined : onSaveFiles}
+                onApplyCode={onApplyCode}
                 pricing={pricing}
               />
             )
