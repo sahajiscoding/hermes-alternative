@@ -55,7 +55,7 @@ POST /api/v1/conversations/:id/approvals/:stepId   {"approve": true}`}</pre>
           The Sesori phone app can steer real coding sessions on this PC. Point its bridge at Hermes once, and pick
           Hermes there instead of another agent:
         </p>
-        <pre className="mt-2 max-w-md overflow-x-auto rounded-lg border border-line bg-surface p-3 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{`sesori-bridge --hermes-bin "C:\\Program Files\\Hermes Alternative\\Hermes Alternative.exe"`}</pre>
+        <pre className="mt-2 max-w-md overflow-x-auto rounded-lg border border-line bg-surface p-3 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{`sesori-bridge --hermes-bin "%LOCALAPPDATA%\\Programs\\Hermes Alternative\\Hermes Alternative.exe"`}</pre>
         <p className="mt-2 max-w-md leading-relaxed text-muted">
           The bridge starts Hermes in its <span className="font-mono">acp</span> mode, so a session from your phone
           works in the folder you open there, with the same model, tools and checkpoints — and every file change or

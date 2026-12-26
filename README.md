@@ -79,10 +79,10 @@ Two things borrowed from Sesori's phone cockpit belong here too:
 Sesori is a phone app for steering coding agents on your own PC, and it can steer this one. Point its bridge at Hermes once:
 
 ```bash
-sesori-bridge --hermes-bin "C:\Program Files\Hermes Alternative\Hermes Alternative.exe"
+sesori-bridge --hermes-bin "%LOCALAPPDATA%\Programs\Hermes Alternative\Hermes Alternative.exe"
 ```
 
-Then pick **Hermes** as the agent in the app. The bridge starts Hermes in `hermes acp` mode — the Agent Client Protocol over stdin/stdout — and from then on a session on your phone is a real chat here: the folder you open becomes the chat's folder, replies stream as they are written, and every file change or command arrives as a card showing the difference before it runs, exactly like the approval prompt on the PC. Stopping a turn, replaying a session's history after a reconnect, and reading thinking all work. Nothing has to be switched on under Settings → Phone for this; the bridge makes the connection, not the Wi-Fi server.
+That is the installed copy's path; the portable `.exe` works too — point the flag at whichever one you run. Then pick **Hermes** as the agent in the app. The bridge starts Hermes in `hermes acp` mode — the Agent Client Protocol over stdin/stdout — and from then on a session on your phone is a real chat here: the folder you open becomes the chat's folder, replies stream as they are written, and every file change or command arrives as a card showing the difference before it runs, exactly like the approval prompt on the PC. Stopping a turn, replaying a session's history after a reconnect, and reading thinking all work. Nothing has to be switched on under Settings → Phone for this; the bridge makes the connection, not the Wi-Fi server.
 
 Two things worth knowing:
 
