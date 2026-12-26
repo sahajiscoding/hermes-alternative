@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -10,6 +11,7 @@ import type {
   ChatMessage,
   Conversation,
   ModelInfo,
+  McpServerConfig,
   ModelRef,
   ProviderId,
   ProviderState,
@@ -24,7 +26,9 @@ import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
 import type { BrowserDriver, ScreenDriver } from './browser.js'
 import type { DesktopDriver } from './desktop.js'
-import { McpManager } from './mcp.js'
+import { McpClient, McpManager } from './mcp.js'
+import type { Embedder } from '../agent/semantic.js'
+import { priceFor } from '../../shared/pricing.js'
 import {
   ChatError,
   PROVIDERS,
@@ -91,6 +95,28 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
   providers(): ProviderState[] {
     return PROVIDERS.map((definition) => this.providerState(definition.id))
+  }
+
+  /**
+   * The cheapest priced model among connected providers, when the user has
+   * turned on auto-route — for background chores (compaction, helpers,
+   * scheduled tasks) where the flagship model is overkill. Off, or when
+   * nothing is priced, the current model stands.
+   */
+  routedModel(current: ModelRef): ModelRef {
+    if (!this.store.settings.autoRoute) return current
+    const overrides = this.store.settings.modelPricing
+    let best: { ref: ModelRef; score: number } | null = null
+    for (const provider of this.providers()) {
+      if (!provider.connected) continue
+      for (const model of provider.models) {
+        const price = priceFor(model.id, overrides)
+        if (!price) continue
+        const score = price.input + price.output
+        if (!best || score < best.score) best = { ref: { provider: provider.id, id: model.id }, score }
+      }
+    }
+    return best?.ref ?? current
   }
 
   private providerState(id: ProviderId): ProviderState {
@@ -307,10 +333,17 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     } catch {
       throw new ChatError('That file is not a Hermes chat backup (it isn’t JSON).')
     }
-    const list = (parsed as { conversations?: unknown })?.conversations
+    let list = (parsed as { conversations?: unknown })?.conversations
+    if (!Array.isArray(list) && Array.isArray(parsed)) {
+      // ChatGPT and Claude exports are bare arrays with their own shapes.
+      const converted = foreignChats(parsed)
+      if (!converted.length) throw new ChatError('That file doesn’t look like a Hermes chat backup.')
+      list = converted
+    }
     if (!Array.isArray(list)) throw new ChatError('That file doesn’t look like a Hermes chat backup.')
+    const items = list as unknown[]
     let count = 0
-    for (const raw of list.slice(0, 500)) {
+    for (const raw of items.slice(0, 500)) {
       const conv = raw as Partial<Conversation> | null
       if (!conv || typeof conv !== 'object' || !Array.isArray(conv.messages)) continue
       const messages = conv.messages.filter(
@@ -358,6 +391,76 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     const key = this.credentials.getSecret('websearch')
     if (!key) return undefined
     return { provider: this.store.settings.webSearchProvider ?? 'brave', key }
+  }
+
+  /** Labels for finding a chat again. Cleaned up here so the UI stays forgiving. */
+  async setConversationTags(id: string, tags: string[]): Promise<void> {
+    const conversation = this.idle(id)
+    const seen = new Set<string>()
+    const cleaned: string[] = []
+    for (const raw of tags) {
+      const tag = raw.trim().slice(0, 30)
+      if (tag && !seen.has(tag.toLowerCase())) {
+        seen.add(tag.toLowerCase())
+        cleaned.push(tag)
+      }
+      if (cleaned.length >= 8) break
+    }
+    conversation.tags = cleaned.length ? cleaned : undefined
+    this.changed(conversation)
+  }
+
+  /** One screen/window snapshot as a data URL, for the composer's screen-watch toggle. Null when unavailable. */
+  async captureScreen(target?: string): Promise<string | null> {
+    if (!this.screen) return null
+    try {
+      const shot = await this.screen.screenshot(target?.trim() ? target.trim() : undefined)
+      return shot.image
+    } catch {
+      return null
+    }
+  }
+
+  /** Starts a tool server once and lists its tools — the Settings → Tools test button. */
+  async testMcpServer(server: McpServerConfig): Promise<string[]> {
+    const client = new McpClient(server)
+    try {
+      await client.start()
+      return client.tools.map((tool) => tool.name)
+    } finally {
+      client.stop()
+    }
+  }
+
+  /** Embeddings through the connected OpenAI-compatible provider, for semantic_search. */
+  private embedderFor(model: ModelRef | null | undefined): Embedder | undefined {
+    if (!model) return undefined
+    const provider = providerById(model.provider)
+    if (provider.protocol === 'anthropic') return undefined
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials?.key) return undefined
+    const key = credentials.key
+    const base = credentials.baseUrl || provider.defaultBaseUrl
+    const root = (provider.apiRoot?.(base) ?? base).replace(/\/+$/, '')
+    const embedModel = model.provider.startsWith('openrouter') ? 'openai/text-embedding-3-small' : 'text-embedding-3-small'
+    return async (texts: string[]) => {
+      let response: Response
+      try {
+        response = await this.fetcher(`${root}/embeddings`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: embedModel, input: texts }),
+        })
+      } catch (error) {
+        throw new ChatError(`Semantic search could not reach the embeddings endpoint: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 200)
+        throw new ChatError(`Embeddings answered ${response.status}. ${detail}`.trim())
+      }
+      const data = (await response.json().catch(() => null)) as { data?: { embedding?: number[] }[] } | null
+      return (data?.data ?? []).map((entry) => entry.embedding ?? [])
+    }
   }
 
   async deleteConversation(id: string): Promise<void> {
@@ -505,6 +608,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     signal: AbortSignal,
     keepTail: number,
   ): Promise<boolean> {
+    model = this.routedModel(model)
     const from = conversation.compactedCount ?? 0
     const end = conversation.messages.length - keepTail
     if (end <= from) return false
@@ -866,6 +970,28 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         this.announce(conversation)
         return
       }
+      if (call.name === 'edit_image') {
+        step.status = 'running'
+        this.announce(conversation)
+        const model = answer.model ?? this.store.settings.model
+        if (!model) throw new ChatError('Choose a model first — image editing needs a provider.')
+        const outcome = await this.editImage(call, model, workspace, conversation)
+        step.status = 'done'
+        step.result = outcome.text
+        step.image = outcome.image
+        this.announce(conversation)
+        return
+      }
+      if (call.name === 'transcribe_audio') {
+        step.status = 'running'
+        this.announce(conversation)
+        const model = answer.model ?? this.store.settings.model
+        if (!model) throw new ChatError('Choose a model first — transcription needs a provider.')
+        step.result = await this.transcribeAudio(call, model, workspace)
+        step.status = 'done'
+        this.announce(conversation)
+        return
+      }
       let announced = 0
       const outcome = await runTool(workspace, call.name, call.input, signal, (output) => {
         const now = Date.now()
@@ -873,7 +999,12 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         announced = now
         step.result = `$ ${String(call.input.command ?? '')}\n${output}`
         this.announce(conversation)
-      }, { search: this.searchSetup(), fetchFn: this.fetcher, desktop: this.desktop ?? undefined })
+      }, {
+        search: this.searchSetup(),
+        fetchFn: this.fetcher,
+        desktop: this.desktop ?? undefined,
+        embed: this.embedderFor(answer.model ?? this.store.settings.model),
+      })
       step.status = 'done'
       step.result = outcome.result
       if (outcome.path !== undefined) step.path = outcome.path
@@ -890,15 +1021,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   private async createImage(call: ToolCall, model: ModelRef): Promise<{ text: string; image: string }> {
     const prompt = needText(call, 'prompt')
     const provider = providerById(model.provider)
-    if (provider.protocol === 'anthropic') {
-      throw new ChatError(
-        'Claude models cannot generate images. Switch this chat to an OpenAI-compatible model (or name an image model from one) and try again.',
-      )
-    }
-    const credentials = this.credentials.get(model.provider)
-    if (!credentials?.key) throw new ChatError(`Connect ${provider.name} in Settings to generate images.`)
-    const base = credentials.baseUrl || provider.defaultBaseUrl
-    const root = (provider.apiRoot?.(base) ?? base).replace(/\/+$/, '')
+    const { root, key } = this.imageEndpoint(model, provider)
     const imageModel =
       String(call.input.model ?? '').trim() ||
       (model.provider.startsWith('openrouter') ? 'openai/gpt-image-1' : 'gpt-image-1')
@@ -906,15 +1029,34 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     try {
       response = await this.fetcher(`${root}/images/generations`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${credentials.key}`, 'content-type': 'application/json' },
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
         body: JSON.stringify({ model: imageModel, prompt, size: '1024x1024' }),
       })
     } catch (error) {
       throw new ChatError(`Image generation could not be reached: ${error instanceof Error ? error.message : String(error)}`)
     }
+    const image = await this.imageFromResponse(response, 'Image generation')
+    return { text: `Created an image (“${prompt.slice(0, 120)}”) with ${imageModel}.`, image }
+  }
+
+  /** The images endpoint for a model, or why it cannot be used. */
+  private imageEndpoint(model: ModelRef, provider: ReturnType<typeof providerById>): { root: string; key: string } {
+    if (provider.protocol === 'anthropic') {
+      throw new ChatError(
+        'Claude models cannot make images. Switch this chat to an OpenAI-compatible model (or name an image model from one) and try again.',
+      )
+    }
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials?.key) throw new ChatError(`Connect ${provider.name} in Settings to work with images.`)
+    const base = credentials.baseUrl || provider.defaultBaseUrl
+    return { root: (provider.apiRoot?.(base) ?? base).replace(/\/+$/, ''), key: credentials.key }
+  }
+
+  /** The first image out of an images-endpoint answer, as a data URL. */
+  private async imageFromResponse(response: Response, what: string): Promise<string> {
     if (!response.ok) {
       const detail = (await response.text().catch(() => '')).slice(0, 300)
-      throw new ChatError(`Image generation answered ${response.status}. ${detail}`.trim())
+      throw new ChatError(`${what} answered ${response.status}. ${detail}`.trim())
     }
     const data = (await response.json().catch(() => null)) as {
       data?: { b64_json?: string; url?: string }[]
@@ -932,7 +1074,104 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     }
     if (!image) throw new ChatError('The image provider answered, but sent no image back.')
     if (image.length > 3_200_000) throw new ChatError('The generated image was too large to attach to the chat.')
-    return { text: `Created an image (“${prompt.slice(0, 120)}”) with ${imageModel}.`, image }
+    return image
+  }
+
+  /** Edits a picture — a file in the folder, or the latest image in this chat — from a prompt. */
+  private async editImage(
+    call: ToolCall,
+    model: ModelRef,
+    workspace: Workspace | null,
+    conversation: Conversation,
+  ): Promise<{ text: string; image: string }> {
+    const prompt = needText(call, 'prompt')
+    const provider = providerById(model.provider)
+    const { root, key } = this.imageEndpoint(model, provider)
+    const imageModel =
+      String(call.input.model ?? '').trim() ||
+      (model.provider.startsWith('openrouter') ? 'openai/gpt-image-1' : 'gpt-image-1')
+    let bytes: Buffer | undefined
+    let filename = 'image.png'
+    let mime = 'image/png'
+    const pathInput = typeof call.input.path === 'string' ? call.input.path.trim() : ''
+    if (pathInput) {
+      if (!workspace) throw new ChatError('edit_image with a file path needs a folder chat — attach the picture to a message instead, or open a folder.')
+      bytes = workspace.readBytes(pathInput)
+      filename = pathInput.split(/[\\/]/).pop() || filename
+      mime = mimeForName(filename, mime)
+    } else {
+      for (const message of [...conversation.messages].reverse()) {
+        const step = [...(message.steps ?? [])].reverse().find((entry) => entry.image)
+        const dataUrl = step?.image
+        const parsed = dataUrl?.match(/^data:([^;,]+);base64,([\s\S]+)$/)
+        if (parsed) {
+          mime = parsed[1]
+          bytes = Buffer.from(parsed[2], 'base64')
+          filename = `chat-image.${mime.split('/')[1] ?? 'png'}`
+          break
+        }
+      }
+    }
+    if (!bytes) {
+      throw new ChatError('edit_image needs a picture to edit: give “path” (a file in this folder) or have an image earlier in this chat.')
+    }
+    const form = new FormData()
+    form.append('image', new Blob([new Uint8Array(bytes)], { type: mime }), filename)
+    form.append('prompt', prompt)
+    form.append('model', imageModel)
+    form.append('size', '1024x1024')
+    let response: Response
+    try {
+      response = await this.fetcher(`${root}/images/edits`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}` },
+        body: form,
+      })
+    } catch (error) {
+      throw new ChatError(`Image editing could not be reached: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    const image = await this.imageFromResponse(response, 'Image editing')
+    return { text: `Edited the image (“${prompt.slice(0, 120)}”) with ${imageModel}.`, image }
+  }
+
+  /** Transcribes an audio file from the folder through the provider. */
+  private async transcribeAudio(call: ToolCall, model: ModelRef, workspace: Workspace | null): Promise<string> {
+    const provider = providerById(model.provider)
+    if (provider.protocol === 'anthropic') {
+      throw new ChatError(
+        'Claude models cannot transcribe audio. Switch this chat to an OpenAI-compatible model with a speech-to-text model (whisper-1 by default) and try again.',
+      )
+    }
+    const { root, key } = this.imageEndpoint(model, provider)
+    const audioPath = typeof call.input.path === 'string' ? call.input.path.trim() : ''
+    if (!audioPath) throw new ChatError('transcribe_audio needs “path” — an audio file in this folder.')
+    if (!workspace) throw new ChatError('transcribe_audio needs a folder chat, so it can reach the audio file.')
+    const bytes = workspace.readBytes(audioPath)
+    if (bytes.length > 25_000_000) {
+      throw new ChatError(`“${audioPath}” is ${Math.round(bytes.length / 1_000_000)} MB — providers cap transcription uploads at 25 MB. Split the recording first.`)
+    }
+    const filename = audioPath.split(/[\\/]/).pop() || 'audio.mp3'
+    const form = new FormData()
+    form.append('file', new Blob([new Uint8Array(bytes)], { type: mimeForName(filename, 'audio/mpeg') }), filename)
+    form.append('model', String(call.input.model ?? '').trim() || 'whisper-1')
+    let response: Response
+    try {
+      response = await this.fetcher(`${root}/audio/transcriptions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}` },
+        body: form,
+      })
+    } catch (error) {
+      throw new ChatError(`Transcription could not be reached: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => '')).slice(0, 300)
+      throw new ChatError(`Transcription answered ${response.status}. ${detail}`.trim())
+    }
+    const data = (await response.json().catch(() => null)) as { text?: string } | null
+    const text = data?.text?.trim()
+    if (!text) throw new ChatError('The transcription came back empty — the audio may be silent or in a format the model rejects.')
+    return `Transcription of ${audioPath}:\n\n${text.slice(0, 30_000)}`
   }
 
   /** Runs one browser_* tool against the Hermes browser window. Screenshots come back as images too. */
@@ -979,6 +1218,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     signal: AbortSignal,
     progress: (line: string) => void,
   ): Promise<string> {
+    model = this.routedModel(model)
     const provider = providerById(model.provider)
     const credentials = this.credentials.get(model.provider)
     if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
@@ -1226,6 +1466,16 @@ function wireUserContent(entry: ChatMessage): string | WirePart[] {
   return parts.length ? [{ type: 'text', text }, ...parts] : text
 }
 
+/** A media type guess from a filename's ending, for uploads. */
+function mimeForName(name: string, fallback: string): string {
+  const ext = name.toLowerCase().split('.').pop() ?? ''
+  const known: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+    mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', flac: 'audio/flac', webm: 'audio/webm',
+  }
+  return known[ext] ?? fallback
+}
+
 function needText(call: ToolCall, field: string): string {
   const value = call.input[field]
   if (typeof value !== 'string' || !value.trim()) throw new ChatError(`${call.name} needs “${field}”.`)
@@ -1257,4 +1507,51 @@ function messageOf(error: unknown): string {
   return error instanceof Error && /terminated|socket|ECONN|network|net::ERR/i.test(`${error.message} ${error.cause ?? ''}`)
     ? 'The connection dropped before the reply finished.'
     : 'Something went wrong while getting the reply.'
+}
+
+/**
+ * Normalizes a ChatGPT or Claude conversation export into the plain
+ * { title, messages: [{ role, content }] } shape importChatsFrom already
+ * sanitizes. Unrecognized items are dropped; an empty result means this
+ * was not one of those exports.
+ */
+function foreignChats(parsed: unknown[]): { title?: unknown; messages: { role: string; content: string }[] }[] {
+  const out: { title?: unknown; messages: { role: string; content: string }[] }[] = []
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    // Claude: { chat_messages: [{ sender: "human"|"assistant", text }] }
+    if (Array.isArray(record.chat_messages)) {
+      const messages = (record.chat_messages as Record<string, unknown>[])
+        .map((entry) => ({
+          role: entry?.sender === 'assistant' ? 'assistant' : entry?.sender === 'human' ? 'user' : '',
+          content: typeof entry?.text === 'string' ? entry.text : '',
+        }))
+        .filter((entry) => entry.role && entry.content)
+      if (messages.length) out.push({ title: record.name ?? record.title, messages })
+      continue
+    }
+    // ChatGPT: { title, mapping: { id: { message: { author: { role }, content: { parts } } } } }
+    if (record.mapping && typeof record.mapping === 'object') {
+      const nodes = Object.values(record.mapping as Record<string, unknown>)
+        .map((node) => (node as Record<string, unknown>)?.message as Record<string, unknown> | undefined)
+        .filter(Boolean)
+        .map((message) => {
+          const author = message?.author as Record<string, unknown> | undefined
+          const content = message?.content as Record<string, unknown> | undefined
+          const parts = Array.isArray(content?.parts)
+            ? (content.parts as unknown[]).filter((part): part is string => typeof part === 'string').join('')
+            : ''
+          return {
+            role: author?.role === 'assistant' ? 'assistant' : author?.role === 'user' ? 'user' : '',
+            content: parts,
+            at: typeof message?.create_time === 'number' ? (message.create_time as number) : 0,
+          }
+        })
+        .filter((entry) => entry.role && entry.content)
+        .sort((a, b) => a.at - b.at)
+      if (nodes.length) out.push({ title: record.title, messages: nodes })
+    }
+  }
+  return out
 }

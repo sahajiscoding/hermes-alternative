@@ -26,10 +26,12 @@ interface Parts {
   saveTextFile?: (name: string, content: string) => Promise<boolean>
   /** Asks for a text file and reads it, for chat backup import. Same reason as above. */
   openTextFile?: () => Promise<string | null>
+  /** Renders HTML to a PDF at a path the user picks. Same reason as above. */
+  savePdf?: (name: string, html: string) => Promise<boolean>
 }
 
 /** Builds the calls the desktop window and paired phones are allowed to make. */
-export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile, openTextFile }: Parts) {
+export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf }: Parts) {
   const chooseFolder = pickFolder ?? (async () => null)
   const writeTextFile =
     saveTextFile ??
@@ -60,6 +62,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     approveStep: (...args) => chat.approveStep(...args),
     setPlan: (...args) => chat.setPlan(...args),
     forkConversation: (...args) => chat.forkConversation(...args),
+    setConversationTags: (...args) => chat.setConversationTags(...args),
   }
 
   const desktopApi: DesktopApi = {
@@ -91,6 +94,12 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
       return text === null ? 0 : chat.importChatsFrom(text)
     },
     setWebSearchKey: async (...args) => chat.setWebSearchKey(...args),
+    captureScreen: async (...args) => chat.captureScreen(...args),
+    testMcpServer: async (...args) => chat.testMcpServer(...args),
+    saveChatPdf: async (...args) => {
+      if (!savePdf) throw new Error('Saving PDFs is only available inside the Hermes desktop app.')
+      return savePdf(...args)
+    },
   }
 
   // Phones talk plain HTTP on the local network, so they only get what the chat needs.

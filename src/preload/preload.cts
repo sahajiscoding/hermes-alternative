@@ -45,11 +45,15 @@ const methods = [
   'listWorkspaceSkills',
   'folderDiff',
   'saveTextFile',
+  'captureScreen',
+  'testMcpServer',
+  'saveChatPdf',
   'exportAllChats',
   'importChats',
   'setWebSearchKey',
   'setPlan',
   'forkConversation',
+  'setConversationTags',
 ]
 
 contextBridge.exposeInMainWorld('hermes', {

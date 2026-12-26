@@ -49,8 +49,17 @@ function start(): void {
   const tasks = new TaskRunner({
     tasks: () => store.settings.tasks ?? [],
     save: (all) => store.saveSettings({ tasks: all }),
-    send: (input) => chat.send(input),
+    send: (input) => chat.send(store.settings.autoRoute ? { ...input, model: chat.routedModel(input.model) } : input),
     busy: (id) => store.get(id)?.busy ?? false,
+    onRun: (task, conversationId, error) => {
+      const runs = store.settings.taskRuns ?? []
+      store.saveSettings({
+        taskRuns: [
+          { taskId: task.id, prompt: task.prompt, at: Date.now(), conversationId, error },
+          ...runs,
+        ].slice(0, 50),
+      })
+    },
   })
   tasks.start()
   // Ping the user the moment a step waits for them, or a reply lands, while they're looking elsewhere.
@@ -80,7 +89,7 @@ function start(): void {
     call: (method, args) => api.fromPhone(method, args),
     onChange: (state) => emit({ type: 'phone', phone: state }),
   })
-  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile, openTextFile })
+  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf })
 
   async function onSettings(settings: Settings, patch: Partial<Settings>): Promise<void> {
     if (patch.theme) nativeTheme.themeSource = settings.theme
@@ -139,7 +148,7 @@ async function saveTextFile(name: string, content: string): Promise<boolean> {
   const result = await dialog.showSaveDialog(mainWindow ?? undefined!, {
     title: 'Save chat as Markdown',
     defaultPath: name,
-    filters: [{ name: 'Text files', extensions: ['md', 'txt', 'json'] }],
+    filters: [{ name: 'Text files', extensions: ['md', 'txt', 'json', 'html'] }],
   })
   if (result.canceled || !result.filePath) return false
   await fs.promises.writeFile(result.filePath, content, 'utf8')
@@ -155,6 +164,24 @@ async function openTextFile(): Promise<string | null> {
   const file = result.canceled ? undefined : result.filePaths[0]
   if (!file) return null
   return fs.promises.readFile(file, 'utf8')
+}
+
+async function savePdf(name: string, html: string): Promise<boolean> {
+  const result = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+    title: 'Save chat as PDF',
+    defaultPath: name.endsWith('.pdf') ? name : `${name}.pdf`,
+    filters: [{ name: 'PDF document', extensions: ['pdf'] }],
+  })
+  if (result.canceled || !result.filePath) return false
+  const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true } })
+  try {
+    await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+    const pdf = await win.webContents.printToPDF({ printBackground: true })
+    await fs.promises.writeFile(result.filePath, pdf)
+    return true
+  } finally {
+    win.destroy()
+  }
 }
 
 async function createWindow(): Promise<void> {  const window = new BrowserWindow({

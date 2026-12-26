@@ -24,6 +24,26 @@ const toDraft = (server: McpServerConfig): Draft => ({
   enabled: server.enabled,
 })
 
+/** A draft as it will be saved — one builder for Save and for Test. */
+const buildServer = (draft: Draft): McpServerConfig | null => {
+  const name = draft.name.trim()
+  const command = draft.command.trim()
+  if (!name && !command) return null
+  const env: Record<string, string> = {}
+  for (const line of draft.env.split('\n')) {
+    const cut = line.indexOf('=')
+    if (cut > 0) env[line.slice(0, cut).trim()] = line.slice(cut + 1)
+  }
+  return {
+    id: draft.id || crypto.randomUUID(),
+    name: name || 'server',
+    command,
+    args: draft.args.trim() ? draft.args.trim().split(/\s+/) : [],
+    env: Object.keys(env).length ? env : undefined,
+    enabled: draft.enabled,
+  }
+}
+
 const newDraft = (): Draft => ({
   id: crypto.randomUUID(),
   name: '',
@@ -43,27 +63,31 @@ export function ToolsPanel({ desktop, settings }: { desktop: DesktopApi; setting
   const patch = (index: number, changes: Partial<Draft>) =>
     setDrafts((current) => current.map((draft, at) => (at === index ? { ...draft, ...changes } : draft)))
 
+  const [testNotes, setTestNotes] = useState<Record<number, string>>({})
+
+  const testServer = (index: number) => {
+    const config = buildServer(drafts[index])
+    if (!config?.command) {
+      setTestNotes((notes) => ({ ...notes, [index]: 'Give it a command first, then test.' }))
+      return
+    }
+    setTestNotes((notes) => ({ ...notes, [index]: 'Starting it up…' }))
+    void desktop
+      .testMcpServer(config)
+      .then((tools) =>
+        setTestNotes((notes) => ({
+          ...notes,
+          [index]: tools.length ? `Works — ${tools.length} tool${tools.length === 1 ? '' : 's'}: ${tools.join(', ')}` : 'It started, but offers no tools.',
+        })),
+      )
+      .catch((reason: Error) =>
+        setTestNotes((notes) => ({ ...notes, [index]: `Didn’t start: ${reason.message}` })),
+      )
+  }
+
   const save = (event: { preventDefault: () => void }) => {
     event.preventDefault()
-    const servers: McpServerConfig[] = []
-    for (const draft of drafts) {
-      const name = draft.name.trim()
-      const command = draft.command.trim()
-      if (!name && !command) continue
-      const env: Record<string, string> = {}
-      for (const line of draft.env.split('\n')) {
-        const cut = line.indexOf('=')
-        if (cut > 0) env[line.slice(0, cut).trim()] = line.slice(cut + 1)
-      }
-      servers.push({
-        id: draft.id || crypto.randomUUID(),
-        name: name || 'server',
-        command,
-        args: draft.args.trim() ? draft.args.trim().split(/\s+/) : [],
-        env: Object.keys(env).length ? env : undefined,
-        enabled: draft.enabled,
-      })
-    }
+    const servers = drafts.map(buildServer).filter((server): server is McpServerConfig => Boolean(server))
     void call(async () => {
       await desktop.updateSettings({ mcpServers: servers })
       setNote('Saved. Servers start on the next reply that can use them; if one fails to start, Hermes just carries on without it.')
@@ -85,6 +109,25 @@ export function ToolsPanel({ desktop, settings }: { desktop: DesktopApi; setting
           server. They start locally over stdio, and every call waits for your approval unless auto-approve is on.
           A server that won’t start is skipped quietly.
         </p>
+      </div>
+      <div className="border-b border-line py-4">
+        <p className="font-medium">One-click presets</p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Common servers, filled in for you. Add one, adjust it if needed, then Save. Most need Node.js
+          (<span className="font-mono">npx</span>) installed; the fetch server uses <span className="font-mono">uvx</span> (Python).
+        </p>
+        <div className="mt-3 space-y-2">
+          {PRESETS.map((preset) => (
+            <PresetCard
+              key={preset.label}
+              preset={preset}
+              onAdd={(draft) => {
+                setDrafts((current) => [...current, draft])
+                setNote(null)
+              }}
+            />
+          ))}
+        </div>
       </div>
       {drafts.length === 0 && (
         <p className="border-b border-line py-4 text-sm text-muted">
@@ -111,14 +154,19 @@ export function ToolsPanel({ desktop, settings }: { desktop: DesktopApi; setting
               placeholder="Name — e.g. files"
               className={cn(fieldClass, 'max-w-44')}
             />
-            <Button
-              type="button"
-              kind="danger"
-              className="ml-auto h-8"
-              onClick={() => setDrafts((current) => current.filter((_, at) => at !== index))}
-            >
-              Remove
-            </Button>
+            <div className="ml-auto flex gap-2">
+              <Button type="button" className="h-8" onClick={() => testServer(index)}>
+                Test
+              </Button>
+              <Button
+                type="button"
+                kind="danger"
+                className="h-8"
+                onClick={() => setDrafts((current) => current.filter((_, at) => at !== index))}
+              >
+                Remove
+              </Button>
+            </div>
           </div>
           <input
             aria-label="Command"
@@ -142,6 +190,7 @@ export function ToolsPanel({ desktop, settings }: { desktop: DesktopApi; setting
             placeholder={'Environment, one KEY=value per line (optional)'}
             className={cn(fieldClass, 'resize-y font-mono text-xs')}
           />
+          {testNotes[index] && <p className="text-xs text-muted">{testNotes[index]}</p>}
         </div>
       ))}
       <Row title="Servers" detail={note ?? 'Changes apply to the next reply.'}>
@@ -156,5 +205,108 @@ export function ToolsPanel({ desktop, settings }: { desktop: DesktopApi; setting
       </Row>
       {error && <Problem>{error}</Problem>}
     </form>
+  )
+}
+
+interface Preset {
+  label: string
+  blurb: string
+  name: string
+  command: string
+  args: string
+  /** What the one text box means (a folder, a token…), when the preset has one. */
+  extraLabel?: string
+  extraPlaceholder?: string
+  /** Turns the box's text into an argument or an env line. */
+  extraKind?: 'arg' | 'env'
+  envKey?: string
+}
+
+const PRESETS: Preset[] = [
+  {
+    label: 'Filesystem',
+    blurb: 'Let Hermes read and write inside one folder you choose.',
+    name: 'files',
+    command: 'npx',
+    args: '-y @modelcontextprotocol/server-filesystem',
+    extraLabel: 'Folder to share',
+    extraPlaceholder: 'C:\\work',
+    extraKind: 'arg',
+  },
+  {
+    label: 'GitHub',
+    blurb: 'Issues, pull requests and repos through a personal access token.',
+    name: 'github',
+    command: 'npx',
+    args: '-y @modelcontextprotocol/server-github',
+    extraLabel: 'GitHub personal access token',
+    extraPlaceholder: 'ghp_…',
+    extraKind: 'env',
+    envKey: 'GITHUB_TOKEN',
+  },
+  {
+    label: 'SQLite',
+    blurb: 'Query a local SQLite database file.',
+    name: 'sqlite',
+    command: 'npx',
+    args: '-y mcp-server-sqlite --db-path',
+    extraLabel: 'Database file path',
+    extraPlaceholder: 'C:\\data\\app.db',
+    extraKind: 'arg',
+  },
+  {
+    label: 'Brave Search',
+    blurb: 'Web search through Brave (a free API key works).',
+    name: 'brave-search',
+    command: 'npx',
+    args: '-y @modelcontextprotocol/server-brave-search',
+    extraLabel: 'Brave API key',
+    extraPlaceholder: 'BSA…',
+    extraKind: 'env',
+    envKey: 'BRAVE_API_KEY',
+  },
+  {
+    label: 'Fetch',
+    blurb: 'Fetch web pages as markdown (Python uvx).',
+    name: 'fetch',
+    command: 'uvx',
+    args: 'mcp-server-fetch',
+  },
+]
+
+/** One preset row: what it does, its one input when it needs one, and Add. */
+function PresetCard({ preset, onAdd }: { preset: Preset; onAdd: (draft: Draft) => void }) {
+  const [extra, setExtra] = useState('')
+  const add = () => {
+    const value = extra.trim()
+    onAdd({
+      ...newDraft(),
+      name: preset.name,
+      command: preset.command,
+      args: preset.extraKind === 'arg' && value ? `${preset.args} ${value}` : preset.args,
+      env: preset.extraKind === 'env' && value && preset.envKey ? `${preset.envKey}=${value}` : '',
+      enabled: true,
+    })
+    setExtra('')
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2">
+      <div className="min-w-44 flex-1">
+        <p className="text-sm font-medium">{preset.label}</p>
+        <p className="text-xs text-muted">{preset.blurb}</p>
+      </div>
+      {preset.extraLabel && (
+        <input
+          aria-label={`${preset.label}: ${preset.extraLabel}`}
+          value={extra}
+          onChange={(event) => setExtra(event.target.value)}
+          placeholder={preset.extraPlaceholder}
+          className={cn(fieldClass, 'h-8 w-48 font-mono text-xs')}
+        />
+      )}
+      <Button type="button" className="h-8" onClick={add}>
+        Add
+      </Button>
+    </div>
   )
 }

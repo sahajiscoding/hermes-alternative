@@ -178,6 +178,30 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
       </div>
 
       <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="auto-route">
+          Cheaper model for background chores
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Summaries, helper research and scheduled tasks can quietly use the cheapest priced model among your
+          connected providers instead of the chat's model. Replies you actually read keep the model you picked.
+        </p>
+        <label className="mt-3 flex max-w-md cursor-pointer items-start gap-3 text-sm">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.autoRoute)}
+            onChange={(event) => void call(() => desktop.updateSettings({ autoRoute: event.target.checked }))}
+            className="mt-0.5 size-4 shrink-0 accent-blue"
+          />
+          <span>
+            Auto-route background work to the cheapest priced model
+            <span className="mt-0.5 block text-xs text-muted">
+              Prices come from the built-in table (and your overrides above). Unpriced models are never picked.
+            </span>
+          </span>
+        </label>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
         <p className="font-medium" id="web-search">
           Web search
         </p>

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { conversationToMarkdown } from '../../shared/export-chat'
+import { conversationToHtml, conversationToMarkdown } from '../../shared/export-chat'
 import { flushSync } from 'react-dom'
-import { Settings as SettingsIcon } from 'lucide-react'
-import type { Attachment, ChatMode, ConversationSummary, ModelRef, ProviderId } from '../../shared/types'
+import { ArrowLeftRight, Settings as SettingsIcon, X } from 'lucide-react'
+import type { Attachment, ChatMode, Conversation, ConversationSummary, ModelRef, ProviderId, ProviderState } from '../../shared/types'
 import type { Client } from '../client'
 import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -91,7 +91,12 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       onRename: (id, title) => void run(client.renameConversation(id, title)),
       onPin: (id, pinned) => void run(client.setPinned(id, pinned)),
       onDelete: setDeleting,
+      onTags: (id, tags) => void run(client.setConversationTags(id, tags)),
+      onExport: (id, format) => exportChatById(id, format),
+      onExportPdf: client.desktop ? (id) => exportPdfById(id) : undefined,
     }),
+    // exportChatById/exportPdfById are defined below with useCallback; the
+    // closures only run on click, after they exist.
     [client, run],
   )
 
@@ -159,6 +164,45 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   // --- The folder this chat works in --------------------------------------
   // Phones can't reach the files on the PC, so none of this is shown or sent to them.
   const desktop = client.desktop
+
+  const exportChatById = useCallback(
+    (id: string, format: 'md' | 'html') => {
+      void run(
+        (async () => {
+          const conv = await client.getConversation(id)
+          if (!conv) throw new Error('That chat could not be opened for export.')
+          const base = conv.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'
+          const content = format === 'md' ? conversationToMarkdown(conv) : conversationToHtml(conv)
+          if (desktop) {
+            await desktop.saveTextFile(`${base}.${format}`, content)
+          } else {
+            const url = URL.createObjectURL(new Blob([content], { type: format === 'md' ? 'text/markdown' : 'text/html' }))
+            const link = document.createElement('a')
+            link.href = url
+            link.download = `${base}.${format}`
+            link.click()
+            URL.revokeObjectURL(url)
+          }
+        })(),
+      )
+    },
+    [client, desktop, run],
+  )
+
+  const exportPdfById = useCallback(
+    (id: string) => {
+      void run(
+        (async () => {
+          if (!desktop) return
+          const conv = await client.getConversation(id)
+          if (!conv) throw new Error('That chat could not be opened for export.')
+          const base = conv.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'
+          await desktop.saveChatPdf(`${base}.pdf`, conversationToHtml(conv))
+        })(),
+      )
+    },
+    [client, desktop, run],
+  )
   const folder = openId ? (conversation?.workspace ?? null) : app?.settings.workspace ?? null
   const onPickFolder = useCallback(
     () =>
@@ -237,6 +281,123 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     [client, openId, run],
   )
 
+  // --- Voice conversation, screen watch, and model compare -------------------
+  // State and effects live above the loading guard (hooks must run every
+  // render); the loop talks to `send` through a ref it fills in below.
+  const sendRef = useRef<(text: string, attachments: Attachment[], planOn: boolean) => Promise<boolean>>(async () => false)
+  const [voiceOn, setVoiceOn] = useState(false)
+  const voiceOnRef = useRef(false)
+  const recognitionRef = useRef<{ start: () => void; stop: () => void; abort?: () => void } | null>(null)
+  const voiceWorking = useRef(false)
+  const spokenRef = useRef<string | null>(null)
+  const [watchOn, setWatchOn] = useState(false)
+  const [watchImage, setWatchImage] = useState<string | null>(null)
+  const [compareOn, setCompareOn] = useState(false)
+  const [compareModel, setCompareModel] = useState<ModelRef | null>(null)
+  const [comparePair, setComparePair] = useState<{ mine: string; twin: string } | null>(null)
+  const [compareOpen, setCompareOpen] = useState(false)
+
+  const startListening = useCallback(() => {
+    const scope = window as unknown as Record<string, unknown>
+    const Ctor = (scope.SpeechRecognition ?? scope.webkitSpeechRecognition) as
+      | (new () => Record<string, unknown>)
+      | undefined
+    if (!Ctor) return
+    const rec = new Ctor() as Record<string, any>
+    rec.lang = navigator.language
+    rec.interimResults = false
+    rec.continuous = false
+    rec.onresult = (event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => {
+      const text = Array.from(event.results)
+        .map((result) => result[0]?.transcript ?? '')
+        .join(' ')
+        .trim()
+      if (text) {
+        voiceWorking.current = true
+        void sendRef.current(text, [], planRef.current)
+      }
+    }
+    rec.onend = () => {
+      recognitionRef.current = null
+      // Silence timeouts restart the ear; after a sent message the watcher
+      // below speaks the reply first, then restarts it.
+      if (voiceOnRef.current && !voiceWorking.current) startListening()
+    }
+    rec.onerror = () => {
+      recognitionRef.current = null
+    }
+    recognitionRef.current = rec as { start: () => void; stop: () => void; abort?: () => void }
+    try {
+      rec.start()
+    } catch {
+      recognitionRef.current = null
+    }
+  }, [])
+
+  const planRef = useRef(plan)
+  planRef.current = plan
+
+  const toggleVoice = useCallback(() => {
+    const next = !voiceOnRef.current
+    voiceOnRef.current = next
+    setVoiceOn(next)
+    if (!next) {
+      if (recognitionRef.current?.abort) recognitionRef.current.abort()
+      else recognitionRef.current?.stop()
+      recognitionRef.current = null
+      window.speechSynthesis?.cancel()
+      voiceWorking.current = false
+    } else {
+      spokenRef.current = null
+      startListening()
+    }
+  }, [startListening])
+
+  // When a voice-sent reply lands, read it aloud, then listen again.
+  useEffect(() => {
+    if (!voiceOn || !conversation || conversation.busy) return
+    const last = [...conversation.messages].reverse().find((message) => message.role === 'assistant')
+    if (!last || last.id === spokenRef.current) return
+    spokenRef.current = last.id
+    voiceWorking.current = false
+    const synth = window.speechSynthesis
+    if (last.error || !last.content || !synth || !('SpeechSynthesisUtterance' in window)) {
+      startListening()
+      return
+    }
+    synth.cancel()
+    const utter = new SpeechSynthesisUtterance(last.content.replace(/[#>*`]/g, '').slice(0, 1200))
+    utter.lang = navigator.language
+    utter.onend = () => {
+      if (voiceOnRef.current) startListening()
+    }
+    utter.onerror = () => {
+      if (voiceOnRef.current) startListening()
+    }
+    synth.speak(utter)
+  }, [voiceOn, conversation, startListening])
+
+  // Screen watch: a fresh screenshot every 20 seconds for the next message.
+  useEffect(() => {
+    if (!watchOn || !desktop) return
+    let live = true
+    const grab = async () => {
+      const img = await desktop.captureScreen().catch(() => null)
+      if (live && img) setWatchImage(img)
+    }
+    void grab()
+    const timer = setInterval(() => void grab(), 20_000)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [watchOn, desktop])
+
+  const setWatch = useCallback((on: boolean) => {
+    setWatchOn(on)
+    if (!on) setWatchImage(null)
+  }, [])
+
   if (!app) {
     return problem ? (
       <div className="grid h-dvh place-items-center p-6">
@@ -261,8 +422,31 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         })
         // The reader may have moved on to another chat in the meantime.
         setOpenId((current) => (current === openId ? id : current))
+        // Arena: the same message also goes to the second model, in its own chat.
+        const currentModel = requireModel()
+        if (
+          compareOn &&
+          compareModel &&
+          (compareModel.provider !== currentModel.provider || compareModel.id !== currentModel.id)
+        ) {
+          const twinModel = compareModel
+          void run(
+            (async () => {
+              const twinId = await client.send({
+                text,
+                attachments: attachments.length ? attachments : undefined,
+                model: twinModel,
+                mode,
+                workspace: openId ? (conversation?.workspace ?? undefined) : app.settings.workspace,
+              })
+              setComparePair({ mine: id, twin: twinId })
+            })(),
+          )
+        }
       })(),
     )
+
+  sendRef.current = send
 
   const openSettings = (section: Section) => {
     setConnecting(null)
@@ -371,13 +555,36 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     desktop && folder ? () => desktop.listWorkspaceSkills(folder) : undefined
 
   const draftKey = openId ?? 'new'
+  const voiceSupported = 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window
+  const compareReady = comparePair
+    ? (() => {
+        const mine = app.conversations.find((entry) => entry.id === comparePair.mine)
+        const twin = app.conversations.find((entry) => entry.id === comparePair.twin)
+        return Boolean(mine && twin && !mine.busy && !twin.busy)
+      })()
+    : false
+  const keepCompare = (keepId: string, dropId: string) => {
+    setCompareOpen(false)
+    setComparePair(null)
+    setOpenId(keepId)
+    void run(client.deleteConversation(dropId))
+  }
+
   const composer = (
     <Composer
       key={draftKey}
       envelope={!openId}
       initialText={drafts.current[draftKey] ?? ''}
       busy={conversation?.busy ?? false}
-      blocked={!online ? 'Your PC isn’t reachable' : !model ? 'Choose a model first' : undefined}
+      blocked={
+        !online
+          ? 'Your PC isn’t reachable'
+          : !model
+            ? 'Choose a model first'
+            : compareOn && !compareModel
+              ? 'Pick the second model to compare'
+              : undefined
+      }
       mode={mode}
       onMode={setPickedMode}
       onDraft={(text) => {
@@ -390,6 +597,13 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       mentionApi={mentionApi}
       commands={commands}
       loadSkills={loadSkills}
+      voiceOn={voiceOn}
+      onVoiceToggle={voiceSupported ? toggleVoice : undefined}
+      watchOn={watchOn}
+      watchImage={watchImage}
+      onWatchToggle={desktop ? setWatch : undefined}
+      compareOn={compareOn}
+      onCompareToggle={() => setCompareOn((on) => !on)}
       workspacePicker={
         <WorkspacePicker
           folder={folder}
@@ -401,14 +615,29 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         />
       }
       modelPicker={
-        <ModelPicker
-          providers={app.providers}
-          openSignal={modelSignal}
-          value={model}
-          onChange={setPickedModel}
-          onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
-          onManage={desktop ? () => openSettings('models') : undefined}
-        />
+        compareOn ? (
+          <span className="flex items-center gap-1">
+            <ModelPicker
+              providers={app.providers}
+              openSignal={modelSignal}
+              value={model}
+              onChange={setPickedModel}
+              onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
+              onManage={desktop ? () => openSettings('models') : undefined}
+            />
+            <span className="text-xs font-medium text-muted">vs</span>
+            <ModelPicker providers={app.providers} value={compareModel} onChange={setCompareModel} />
+          </span>
+        ) : (
+          <ModelPicker
+            providers={app.providers}
+            openSignal={modelSignal}
+            value={model}
+            onChange={setPickedModel}
+            onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
+            onManage={desktop ? () => openSettings('models') : undefined}
+          />
+        )
       }
     />
   )
@@ -520,10 +749,40 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 {problem}
               </Problem>
             )}
+            {comparePair && compareReady && !compareOpen && (
+              <div className="mb-2 flex items-center gap-2 rounded-xl border border-blue/30 bg-blue/10 px-3 py-2 text-sm">
+                <ArrowLeftRight className="size-4 shrink-0 text-blue" />
+                <span className="min-w-0 flex-1 truncate">Two models answered — compare them and keep the better one.</span>
+                <Button kind="primary" className="h-7" onClick={() => setCompareOpen(true)}>
+                  Compare
+                </Button>
+                <button
+                  type="button"
+                  aria-label="Dismiss comparison"
+                  onClick={() => setComparePair(null)}
+                  className="grid size-6 shrink-0 place-items-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            )}
             {openId && composer}
           </div>
         </main>
       </div>
+
+      {comparePair && (
+        <CompareModal
+          client={client}
+          providers={app.providers}
+          pricing={app.settings.modelPricing}
+          showThinking={app.settings.showThinking}
+          pair={comparePair}
+          open={compareOpen}
+          onClose={() => setCompareOpen(false)}
+          onKeep={keepCompare}
+        />
+      )}
 
       <Modal
         title="Uncommitted changes"
@@ -625,8 +884,85 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             // Coming from the welcome screen, the next thing to do is write.
             if (connecting) setSettings(null)
           }}
+          onOpenChat={(id) => {
+            setSettings(null)
+            open(id)
+          }}
         />
       )}
     </div>
+  )
+}
+
+/** Side-by-side answers from two models, with keep-the-winner buttons. */
+function CompareModal({ client, providers, pricing, showThinking, pair, open, onClose, onKeep }: {
+  client: Client
+  providers: ProviderState[]
+  pricing?: Record<string, { input: number; output: number }>
+  showThinking: boolean
+  pair: { mine: string; twin: string }
+  open: boolean
+  onClose: () => void
+  onKeep: (keepId: string, dropId: string) => void
+}) {
+  const [mine, setMine] = useState<Conversation | null>(null)
+  const [twin, setTwin] = useState<Conversation | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    let live = true
+    const load = async () => {
+      const [a, b] = await Promise.all([client.getConversation(pair.mine), client.getConversation(pair.twin)])
+      if (!live) return
+      if (a) setMine(a)
+      if (b) setTwin(b)
+    }
+    void load()
+    const timer = setInterval(() => void load(), 1500)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [open, client, pair])
+
+  const column = (conv: Conversation | null, keepId: string, dropId: string) => {
+    const reply = conv ? [...conv.messages].reverse().find((message) => message.role === 'assistant') : undefined
+    return (
+      <div className="flex h-[54vh] min-w-0 flex-col overflow-hidden rounded-xl border border-line">
+        <div className="flex items-center gap-2 border-b border-line px-3 py-2">
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">
+            {reply?.model ? modelName(reply.model, providers) : conv?.busy ? 'Answering…' : 'No answer yet'}
+          </span>
+          <Button kind="primary" className="h-7 shrink-0" disabled={!conv || conv.busy} onClick={() => onKeep(keepId, dropId)}>
+            Keep this
+          </Button>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col">
+          {conv ? (
+            <Thread
+              conversation={conv}
+              providers={providers}
+              showThinking={showThinking}
+              canApprove={false}
+              onEdit={async () => false}
+              onRetry={() => {}}
+              onApprove={() => {}}
+              pricing={pricing}
+            />
+          ) : (
+            <p className="p-4 text-sm text-muted">Loading…</p>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <Modal title="Compare answers" description="Both models got the same message. Keep the better answer — the other chat is deleted." open={open} onClose={onClose} className="max-w-5xl">
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+        {column(mine, pair.mine, pair.twin)}
+        {column(twin, pair.twin, pair.mine)}
+      </div>
+    </Modal>
   )
 }

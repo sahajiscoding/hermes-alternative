@@ -33,15 +33,17 @@ interface Props {
   /** A provider whose form should already be open. */
   connecting: ProviderId | null
   onConnected: () => void
+  /** Opens a scheduled task run's chat. Absent where navigation isn't possible. */
+  onOpenChat?: (id: string) => void
 }
 
-export function SettingsDialog({ desktop, app, section, onSection, connecting, onConnected }: Props) {
+export function SettingsDialog({ desktop, app, section, onSection, connecting, onConnected, onOpenChat }: Props) {
   const panels: Record<Section, ReactNode> = {
     models: <ModelsPanel desktop={desktop} providers={app.providers} connecting={connecting} onConnected={onConnected} />,
     general: <GeneralPanel desktop={desktop} settings={app.settings} chats={app.conversations.length} />,
     phone: <PhonePanel desktop={desktop} phone={app.phone} enabled={app.settings.phoneAccess} approvals={app.settings.phoneApprovals} />,
     tools: <ToolsPanel desktop={desktop} settings={app.settings} />,
-    tasks: <TasksPanel desktop={desktop} settings={app.settings} providers={app.providers} />,
+    tasks: <TasksPanel desktop={desktop} settings={app.settings} providers={app.providers} onOpenChat={onOpenChat} />,
     updates: <UpdatesPanel desktop={desktop} update={app.update} automatic={app.settings.autoCheckUpdates} />,
   }
   return (

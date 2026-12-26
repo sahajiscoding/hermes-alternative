@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { FolderOpen, Trash2, X } from 'lucide-react'
 import type { DesktopApi, ProviderState, ScheduledTask, Settings } from '../../shared/types'
 import { modelName } from '../lib/models'
+import { nextCronAfter } from '../../shared/cron'
 import { Button, IconButton, Problem, fieldClass } from '../ui'
 import { Row, useCall } from './settings-dialog'
 
@@ -20,35 +21,62 @@ export function TasksPanel({
   desktop,
   settings,
   providers,
+  onOpenChat,
 }: {
   desktop: DesktopApi
   settings: Settings
   providers: ProviderState[]
+  /** Opens a finished run's chat. Absent where navigating isn't possible. */
+  onOpenChat?: (id: string) => void
 }) {
   const { busy, error, call } = useCall()
   const [prompt, setPrompt] = useState('')
   const [minutes, setMinutes] = useState(1440)
   const [folder, setFolder] = useState<string | null>(settings.workspace)
+  const [schedule, setSchedule] = useState<'interval' | 'cron'>('interval')
+  const [cronText, setCronText] = useState('0 9 * * 1-5')
+  const [cronError, setCronError] = useState<string | null>(null)
   const tasks = settings.tasks ?? []
+  const runs = settings.taskRuns ?? []
 
   const save = (next: ScheduledTask[]) => void call(() => desktop.updateSettings({ tasks: next }))
 
   const create = () => {
     if (!settings.model || !prompt.trim()) return
     const now = Date.now()
+    let nextRunAt = now + minutes * 60_000
+    let cron: string | undefined
+    if (schedule === 'cron') {
+      try {
+        nextRunAt = nextCronAfter(cronText, now)
+        cron = cronText.trim()
+      } catch (reason) {
+        setCronError(reason instanceof Error ? reason.message : String(reason))
+        return
+      }
+    }
+    setCronError(null)
     const task: ScheduledTask = {
       id: crypto.randomUUID(),
       prompt: prompt.trim(),
       everyMinutes: minutes,
+      cron,
       folder,
       model: settings.model,
       mode: settings.mode,
       enabled: true,
       createdAt: now,
-      nextRunAt: now + minutes * 60_000,
+      nextRunAt,
     }
     setPrompt('')
     save([...tasks, task])
+  }
+
+  const applyTemplate = (templatePrompt: string, cron: string) => {
+    setPrompt(templatePrompt)
+    setSchedule('cron')
+    setCronText(cron)
+    setCronError(null)
   }
 
   return (
@@ -72,7 +100,8 @@ export function TasksPanel({
             title={task.prompt}
             detail={
               <>
-                {intervalLabel(task.everyMinutes)}
+                {task.cron ? `cron “${task.cron}”` : intervalLabel(task.everyMinutes)}
+                {task.nextRunAt ? ` · next ${new Date(task.nextRunAt).toLocaleString()}` : ''}
                 {task.folder ? ` · ${baseName(task.folder)}` : ' · no folder'}
                 {` · ${task.lastRunAt ? `last ran ${new Date(task.lastRunAt).toLocaleString()}` : 'not run yet'}`}
               </>
@@ -111,7 +140,39 @@ export function TasksPanel({
           placeholder="For example: Run the tests in this folder and tell me what failed."
           className={`${fieldClass} mt-2 block w-full resize-y`}
         />
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button type="button" className="h-8" onClick={() => applyTemplate('Give me a digest of what changed in this folder today: files edited, what they mean, anything that looks unfinished.', '0 9 * * 1-5')}>
+            Template: weekday digest, 9am
+          </Button>
+          <Button type="button" className="h-8" onClick={() => applyTemplate('Run the tests and the build in this folder. Report only failures, with the exact error lines.', '0 21 * * 1-5')}>
+            Template: nightly checks, 9pm
+          </Button>
+          <Button type="button" className="h-8" onClick={() => applyTemplate('Look over this folder and list anything stale or half-finished worth my attention this week.', '0 10 * * 1')}>
+            Template: Monday tidy-up
+          </Button>
+        </div>
         <div className="mt-3 flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Schedule type"
+            value={schedule}
+            onChange={(event) => setSchedule(event.target.value as 'interval' | 'cron')}
+            className={fieldClass}
+          >
+            <option value="interval">Repeat every…</option>
+            <option value="cron">On a schedule (cron)</option>
+          </select>
+          {schedule === 'cron' ? (
+            <>
+              <input
+                aria-label="Cron expression"
+                value={cronText}
+                onChange={(event) => { setCronText(event.target.value); setCronError(null) }}
+                placeholder="0 9 * * 1-5"
+                className={`${fieldClass} w-44 font-mono text-xs`}
+              />
+              <span className="text-xs text-muted">minute hour day month weekday — e.g. “0 9 * * 1-5” weekdays at 9am</span>
+            </>
+          ) : (
           <select
             aria-label="How often"
             value={minutes}
@@ -124,6 +185,7 @@ export function TasksPanel({
               </option>
             ))}
           </select>
+          )}
           {folder ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1.5 text-sm">
               <FolderOpen className="size-4 text-muted" />
@@ -157,6 +219,7 @@ export function TasksPanel({
               : 'Choose a model in a chat first'}
           </span>
         </div>
+        {cronError && <p className="mt-2 text-xs text-red">{cronError}</p>}
         <div className="mt-3 flex items-center justify-between gap-4">
           <p className="text-sm text-muted">
             {settings.model
@@ -168,6 +231,33 @@ export function TasksPanel({
           </Button>
         </div>
       </div>
+
+      {runs.length > 0 && (
+        <div className="mt-2 border-t border-line pt-4">
+          <p className="font-medium">Recent runs</p>
+          <p className="mt-1 max-w-md text-sm text-muted">The last few times tasks fired. Open a run's chat to see what it did.</p>
+          {runs.slice(0, 6).map((run, index) => (
+            <Row
+              key={`${run.taskId}-${run.at}-${index}`}
+              title={run.prompt}
+              detail={
+                <>
+                  {new Date(run.at).toLocaleString()}
+                  {run.error ? ` · failed: ${run.error}` : ''}
+                </>
+              }
+            >
+              {run.conversationId && onOpenChat ? (
+                <Button className="h-8 shrink-0" onClick={() => onOpenChat(run.conversationId!)}>
+                  Open chat
+                </Button>
+              ) : (
+                <span />
+              )}
+            </Row>
+          ))}
+        </div>
+      )}
 
       {error && <Problem className="mt-4">{error}</Problem>}
     </>

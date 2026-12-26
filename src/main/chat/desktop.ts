@@ -15,12 +15,24 @@ import { ChatError } from './providers.js'
  */
 export interface DesktopDriver {
   launch(app: string): Promise<string>
-  snapshot(target?: string): Promise<string>
+  snapshot(target?: string, name?: string): Promise<string>
   click(target: string): Promise<string>
   type(target: string, text: string, submit: boolean): Promise<string>
   hotkey(keys: string): Promise<string>
   clickXY(x: number, y: number): Promise<string>
+  rightClick(spot: ClickSpot): Promise<string>
+  doubleClick(spot: ClickSpot): Promise<string>
+  drag(fromX: number, fromY: number, toX: number, toY: number): Promise<string>
+  close(target: string): Promise<string>
+  wait(ms: number): Promise<string>
   scroll(direction: 'up' | 'down', amount: number, x?: number, y?: number): Promise<string>
+}
+
+/** Where a click lands: a snapshot number, or normalized screen coordinates. */
+export interface ClickSpot {
+  target?: string
+  x?: number
+  y?: number
 }
 
 interface DesktopElement {
@@ -143,8 +155,9 @@ function Key-Down($vk) { [HNative]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero
 function Key-Up($vk) { [HNative]::keybd_event([byte]$vk, 0, 2, [UIntPtr]::Zero) }
 `
 
-const snapshotScript = (target: string | null, handle: number) => `
+const snapshotScript = (target: string | null, handle: number, nameFilter = '') => `
 $target = ${target === null ? '$null' : psq(target)}
+$nameFilter = ${psq(nameFilter)}
 $handle = ${Math.trunc(handle) || 0}
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $win = $null
@@ -181,6 +194,7 @@ foreach ($e in $all) {
     $tn = $c.ControlType.ProgrammaticName -replace 'ControlType\\.', ''
     if ($types -notcontains $tn) { continue }
     $nm = $c.Name.Trim()
+    if ($nameFilter -and $nm -notlike "*$nameFilter*") { continue }
     if (-not $nm -and -not $c.AutomationId) { continue }
     $r = $c.BoundingRectangle
     if ($r.Width -le 0 -or $r.Height -le 0) { continue }
@@ -251,8 +265,10 @@ for ($i = $vks.Count - 1; $i -ge 0; $i--) { Key-Up $vks[$i]; Start-Sleep -Millis
 @{ ok = $true } | ConvertTo-Json -Compress
 `
 
+const VIRTUAL_SCREEN = '[System.Windows.Forms.SystemInformation]::VirtualScreen'
+
 const clickXYScript = (x: number, y: number) => `
-$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$b = ${VIRTUAL_SCREEN}
 $px = $b.X + [int](${x} / 1000.0 * $b.Width)
 $py = $b.Y + [int](${y} / 1000.0 * $b.Height)
 Click-At $px $py
@@ -260,7 +276,7 @@ Click-At $px $py
 `
 
 const scrollScript = (delta: number, x: number | undefined, y: number | undefined) => `
-$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$b = ${VIRTUAL_SCREEN}
 $nx = ${x === undefined ? -1 : x}
 $ny = ${y === undefined ? -1 : y}
 if ($nx -ge 0) { $px = $b.X + [int]($nx / 1000.0 * $b.Width) } else { $px = $b.X + [int]($b.Width / 2) }
@@ -278,6 +294,57 @@ try {
 } catch {
   @{ error = $_.Exception.Message } | ConvertTo-Json -Compress
 }
+`
+
+const rightClickScript = (handle: number | null, element: DesktopElement | null, x: number, y: number) => `
+${handle !== null && element ? findScript(handle, element) + '$r = $targetEl.Current.BoundingRectangle\n$cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)' : `$b = ${VIRTUAL_SCREEN}\n$cx = $b.X + [int](${x} / 1000.0 * $b.Width); $cy = $b.Y + [int](${y} / 1000.0 * $b.Height)`}
+[HNative]::SetCursorPos($cx, $cy) | Out-Null
+Start-Sleep -Milliseconds 80
+[HNative]::mouse_event(8, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 40
+[HNative]::mouse_event(16, 0, 0, 0, [UIntPtr]::Zero)
+@{ ok = $true } | ConvertTo-Json -Compress
+`
+
+const doubleClickScript = (handle: number | null, element: DesktopElement | null, x: number, y: number) => `
+${handle !== null && element ? findScript(handle, element) + '$r = $targetEl.Current.BoundingRectangle\n$cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)' : `$b = ${VIRTUAL_SCREEN}\n$cx = $b.X + [int](${x} / 1000.0 * $b.Width); $cy = $b.Y + [int](${y} / 1000.0 * $b.Height)`}
+[HNative]::SetCursorPos($cx, $cy) | Out-Null
+Start-Sleep -Milliseconds 60
+[HNative]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [HNative]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 70
+[HNative]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [HNative]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+@{ ok = $true } | ConvertTo-Json -Compress
+`
+
+const dragScript = (fromX: number, fromY: number, toX: number, toY: number) => `
+$b = ${VIRTUAL_SCREEN}
+$x1 = $b.X + [int](${fromX} / 1000.0 * $b.Width); $y1 = $b.Y + [int](${fromY} / 1000.0 * $b.Height)
+$x2 = $b.X + [int](${toX} / 1000.0 * $b.Width); $y2 = $b.Y + [int](${toY} / 1000.0 * $b.Height)
+[HNative]::SetCursorPos($x1, $y1) | Out-Null
+Start-Sleep -Milliseconds 80
+[HNative]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+for ($i = 1; $i -le 12; $i++) {
+  $t = $i / 12.0
+  [HNative]::SetCursorPos([int]($x1 + ($x2 - $x1) * $t), [int]($y1 + ($y2 - $y1) * $t)) | Out-Null
+  Start-Sleep -Milliseconds 35
+}
+[HNative]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+@{ ok = $true } | ConvertTo-Json -Compress
+`
+
+const closeScript = (target: string) => `
+$wanted = ${psq(target)}
+$proc = Get-Process | Where-Object { $_.MainWindowTitle -like "*$wanted*" } | Select-Object -First 1
+if (-not $proc) {
+  $proc = Get-Process -Name $wanted -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+}
+if (-not $proc) {
+  @{ error = 'No open window or app matches that. desktop_snapshot with no target lists what is focused; name a window title or an app like “notepad”.' } | ConvertTo-Json -Compress
+  return
+}
+$title = $proc.MainWindowTitle
+$asked = $proc.CloseMainWindow()
+@{ ok = $true; title = $title; asked = [bool]$asked } | ConvertTo-Json -Compress
 `
 
 /** Runs one PowerShell script, returning its stdout. Windows only. */
@@ -339,9 +406,9 @@ export class ElectronDesktopDriver implements DesktopDriver {
     return `Opened “${wanted}”.\n\n${view}`
   }
 
-  async snapshot(target?: string): Promise<string> {
-    const view = await this.fetchWindow(target?.trim() ? target.trim() : null, 0)
-    return this.describe(view)
+  async snapshot(target?: string, name?: string): Promise<string> {
+    const view = await this.fetchWindow(target?.trim() ? target.trim() : null, 0, name?.trim() || '')
+    return this.describe(view, name?.trim() || '')
   }
 
   async click(target: string): Promise<string> {
@@ -370,7 +437,55 @@ export class ElectronDesktopDriver implements DesktopDriver {
     const x = coordinate(xInput, 'x')
     const y = coordinate(yInput, 'y')
     await this.run(clickXYScript(x, y))
-    return `Clicked the screen at (${x}, ${y}) of 1000 — coordinates are across the main display. app_screenshot shows the result.`
+    return `Clicked the screen at (${x}, ${y}) of 1000 — coordinates span all displays. app_screenshot shows the result.`
+  }
+
+  async rightClick(spot: ClickSpot): Promise<string> {
+    const { handle, element, x, y } = this.spot(spot)
+    await this.run(rightClickScript(handle, element, x, y))
+    return element
+      ? `Right-clicked [${spot.target}] “${element.name || element.type}”. app_screenshot shows any menu that opened.`
+      : `Right-clicked the screen at (${x}, ${y}). app_screenshot shows any menu that opened.`
+  }
+
+  async doubleClick(spot: ClickSpot): Promise<string> {
+    const { handle, element, x, y } = this.spot(spot)
+    await this.run(doubleClickScript(handle, element, x, y))
+    return element
+      ? `Double-clicked [${spot.target}] “${element.name || element.type}”.`
+      : `Double-clicked the screen at (${x}, ${y}).`
+  }
+
+  async drag(fromX: number, fromY: number, toX: number, toY: number): Promise<string> {
+    const coords = [coordinate(fromX, 'x'), coordinate(fromY, 'y'), coordinate(toX, 'x'), coordinate(toY, 'y')]
+    await this.run(dragScript(coords[0], coords[1], coords[2], coords[3]))
+    return `Dragged from (${coords[0]}, ${coords[1]}) to (${coords[2]}, ${coords[3]}).`
+  }
+
+  async close(target: string): Promise<string> {
+    const wanted = target.trim()
+    if (!wanted) throw new ChatError('Which window or app should I close? Give a window title part or an app name like “notepad”.')
+    const answered = parseJson(await this.run(closeScript(wanted)))
+    this.throwIfError(answered)
+    return `Asked “${String(answered.title ?? wanted)}” to close. If it has unsaved work it may ask about that first — desktop_snapshot or app_screenshot shows where things stand.`
+  }
+
+  async wait(msInput: number): Promise<string> {
+    const ms = Number.isFinite(msInput) ? Math.min(30_000, Math.max(100, Math.trunc(msInput))) : 1000
+    await sleep(ms)
+    return `Waited ${ms} ms.`
+  }
+
+  /** Resolves a click spot (snapshot number or coordinates) against the last snapshot. */
+  private spot(spot: ClickSpot): { handle: number | null; element: DesktopElement | null; x: number; y: number } {
+    if (spot.target !== undefined) {
+      const { window, element } = this.remembered(spot.target)
+      return { handle: window.handle, element, x: 0, y: 0 }
+    }
+    if (spot.x === undefined || spot.y === undefined) {
+      throw new ChatError('Give either a snapshot number (target) or both x and y coordinates.')
+    }
+    return { handle: null, element: null, x: coordinate(spot.x, 'x'), y: coordinate(spot.y, 'y') }
   }
 
   async scroll(direction: 'up' | 'down', amountInput: number, x?: number, y?: number): Promise<string> {
@@ -380,8 +495,8 @@ export class ElectronDesktopDriver implements DesktopDriver {
     return `Scrolled ${direction} by ${notches} ${notches === 1 ? 'notch' : 'notches'}.`
   }
 
-  private async fetchWindow(target: string | null, handle: number): Promise<WindowSnapshot> {
-    const answered = parseJson(await this.run(snapshotScript(target, handle)))
+  private async fetchWindow(target: string | null, handle: number, nameFilter = ''): Promise<WindowSnapshot> {
+    const answered = parseJson(await this.run(snapshotScript(target, handle, nameFilter)))
     if (answered.window === null) {
       const titles = Array.isArray(answered.windows) ? (answered.windows as string[]).filter(Boolean) : []
       throw new ChatError(
@@ -401,12 +516,12 @@ export class ElectronDesktopDriver implements DesktopDriver {
     return view
   }
 
-  private describe(view: WindowSnapshot): string {
+  private describe(view: WindowSnapshot, nameFilter = ''): string {
     const lines = view.elements.map(
       (element, index) => `[${index}] ${element.type} “${element.name || element.aid || '(unnamed)'}”`,
     )
     return [
-      `Window: “${view.title}” — ${view.elements.length} control${view.elements.length === 1 ? '' : 's'}${view.elements.length >= MAX_SHOWN ? ' (showing the first 60)' : ''}.`,
+      `Window: “${view.title}” — ${view.elements.length} control${view.elements.length === 1 ? '' : 's'}${nameFilter ? ` matching “${nameFilter}”` : ''}${view.elements.length >= MAX_SHOWN ? ' (showing the first 60)' : ''}.`,
       lines.length ? lines.join('\n') : 'This window exposes no named controls — use app_screenshot with desktop_click_xy and desktop_hotkey instead.',
       'Act with desktop_click or desktop_type on these numbers. Areas without controls (viewports, canvases) take app_screenshot + desktop_click_xy.',
     ].join('\n')

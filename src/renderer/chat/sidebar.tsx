@@ -24,6 +24,7 @@ export function Sidebar({ client, conversations, openId, search, actions, onOpen
   const [query, setQuery] = useState('')
   const [found, setFound] = useState<Set<string> | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
+  const [tagFilter, setTagFilter] = useState<string | null>(null)
 
   useEffect(() => {
     if (!query.trim()) return setFound(null)
@@ -41,7 +42,10 @@ export function Sidebar({ client, conversations, openId, search, actions, onOpen
     }
   }, [client, query, run])
 
-  const visible = found ? conversations.filter(({ id }) => found.has(id)) : conversations
+  const allTags = [...new Set(conversations.flatMap((chat) => chat.tags ?? []))].sort()
+  const visible = (found ? conversations.filter(({ id }) => found.has(id)) : conversations).filter(
+    (chat) => !tagFilter || chat.tags?.includes(tagFilter),
+  )
 
   return (
     <nav aria-label="Conversations" className="flex h-full flex-col">
@@ -81,6 +85,25 @@ export function Sidebar({ client, conversations, openId, search, actions, onOpen
           {client.desktop && !query && <Shortcut>Ctrl K</Shortcut>}
         </label>
       </div>
+
+      {allTags.length > 0 && (
+        <div className="flex flex-wrap gap-1 px-3 pt-1 pb-2" aria-label="Filter by tag">
+          {allTags.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              aria-pressed={tagFilter === tag}
+              onClick={() => setTagFilter((current) => (current === tag ? null : tag))}
+              className={cn(
+                'rounded-full border px-2 py-0.5 text-xs transition-colors',
+                tagFilter === tag ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
+              )}
+            >
+              {tag}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {groups(visible).map(([label, chats]) => (
@@ -138,6 +161,9 @@ function Row({ chat, open, actions, onOpen, onStartRename }: {
         className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-left text-sm pointer-coarse:py-2.5 pointer-coarse:text-base"
       >
         <span className={cn('block truncate', open ? 'text-ink' : 'text-ink/80')}>{chat.title}</span>
+        {chat.tags && chat.tags.length > 0 && (
+          <span className="block truncate text-[11px] text-muted">{chat.tags.join(' · ')}</span>
+        )}
       </button>
       {chat.busy && <Stripe className="mx-1 w-5 shrink-0 rounded-full" />}
       <ChatMenu chat={chat} actions={actions} onStartRename={onStartRename}>
