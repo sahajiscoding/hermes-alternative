@@ -22,6 +22,8 @@ interface SavedDevice extends PhoneDevice {
 
 export interface PhoneServerOptions {
   dataDir: string
+  /** The app's version, so a phone can say what it reached. */
+  version?: string
   /** Web Push sender. Defaults to one on this data folder; `false` turns it off (tests). */
   push?: PushService | false
   /** Folder with the built web UI. */
@@ -140,6 +142,12 @@ export class PhoneServer {
       routes.get('/mobile/', (_request, reply) => reply.redirect('/mobile'))
       routes.get('/mobile', (_request, reply) =>
         reply.header('cache-control', 'no-cache').sendFile('index.html', this.options.rendererDir),
+      )
+      // Unauthenticated on purpose, and deliberately dull: a phone that can't
+      // pair needs to know whether it reached this PC at all, and nothing here
+      // is worth knowing to anyone else on the Wi-Fi.
+      routes.get('/api/hello', (_request, reply) =>
+        reply.header('cache-control', 'no-store').send({ service: 'hermes-alternative', version: this.options.version ?? null }),
       )
       routes.post('/api/pair', (request, reply) => {
         const body = (request.body ?? {}) as { pin?: unknown; name?: unknown }

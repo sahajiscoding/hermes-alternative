@@ -24,6 +24,21 @@ export async function pair(pin: string): Promise<string> {
   return result.token
 }
 
+/**
+ * Whether this PC answers at all. A phone that can't pair needs to tell "wrong
+ * PIN" apart from "wrong Wi-Fi", and only the PC can say which it is.
+ */
+export async function probe(): Promise<{ reachable: boolean; version?: string }> {
+  try {
+    // Any answer at all means the PC is there; an old build just 404s.
+    const response = await fetch('/api/hello', { cache: 'no-store' })
+    const body = (await response.json().catch(() => ({}))) as { service?: string; version?: string }
+    return { reachable: true, version: body.version ?? undefined }
+  } catch {
+    return { reachable: false }
+  }
+}
+
 function deviceName(): string {
   const agent = navigator.userAgent
   if (/iPhone/.test(agent)) return 'iPhone'

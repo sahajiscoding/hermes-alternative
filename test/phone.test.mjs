@@ -92,6 +92,15 @@ test('nothing useful is reachable without pairing', async (t) => {
   assert.deepEqual(pushy.messages, [])
 })
 
+test('a phone can ask whether it reached the PC without pairing', async (t) => {
+  const { base } = await setup(t)
+  const response = await fetch(`${base}/api/hello`)
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  // Enough to say "same network", and nothing worth reading to anyone else.
+  assert.deepEqual(await response.json(), { service: 'hermes-alternative', version: null })
+})
+
 test('a paired phone can chat but not manage the PC', async (t) => {
   const { base, pair, phone, chat, store } = await setup(t)
   await chat.saveCredentials('openai', { key: GOOD_KEY })

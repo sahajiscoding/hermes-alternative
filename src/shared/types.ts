@@ -510,6 +510,12 @@ export interface ReplyOptions {
 
 export interface SendInput extends ReplyOptions {
   conversationId?: string
+  /**
+   * The id to give a *new* chat, when the caller already picked one — an ACP
+   * session names its conversation before the first message so a phone can keep
+   * the same id across turns. Ignored when `conversationId` is set.
+   */
+  id?: string
   text: string
   /** Files/images going with this message. Text is capped; images ride as data URLs. */
   attachments?: Attachment[]
