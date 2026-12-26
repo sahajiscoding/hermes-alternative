@@ -30,9 +30,11 @@ app.on('exit', (code) => {
 })
 
 let done = false
+let pageError = ''
 function fail(message) {
   // GitHub shows lines that start like this on the pull request.
-  console.error(process.env.GITHUB_ACTIONS ? `::error::${message.replaceAll('\n', '%0A')}` : message)
+  const detail = pageError ? ` Page: ${pageError.replaceAll('%', '').replaceAll('\n', ' ')}` : ''
+  console.error(process.env.GITHUB_ACTIONS ? `::error::${message.replaceAll('\n', '%0A')}${detail.replaceAll('\n', '%0A')}` : message + detail)
   done = true
   app.kill()
   process.exit(1)
@@ -69,9 +71,27 @@ const evaluate = (expression) =>
     socket.addEventListener('message', onMessage)
     socket.send(JSON.stringify({ id: call, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }))
   })
+// Remember the first page error, so a renderer crash says what it was.
+socket.addEventListener('message', ({ data }) => {
+  try {
+    const message = JSON.parse(data)
+    if (message.method === 'Runtime.exceptionThrown') {
+      pageError = JSON.stringify(message.params.exceptionDetails?.exception?.description ?? message.params).slice(0, 400)
+    } else if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
+      pageError = `${pageError} | ${JSON.stringify(message.params.args).slice(0, 300)}`.slice(0, 500)
+    }
+  } catch {}
+})
+socket.send(JSON.stringify({ id: 0, method: 'Runtime.enable', params: {} }))
 
 try {
-  const text = await until('the chat to appear', () => evaluate('document.body.innerText'))
+  const text = await until('the chat to appear', async () => {
+    const running = await evaluate('document.body.innerText').catch(() => undefined)
+    if (running?.includes('Connect a model')) return running
+    const html = await evaluate('document.body.innerHTML.slice(0, 400)').catch(() => '')
+    if (html) pageError = `${pageError} HTML: ${html}`.slice(0, 700)
+    return undefined
+  })
   assert.match(text, /Connect a model to start chatting/)
   const state = await evaluate('window.hermes.getState()')
   assert.equal(state.surface, 'desktop')

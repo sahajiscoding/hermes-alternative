@@ -207,11 +207,19 @@ test('every tool offered to a model has a clear shape', () => {
     'edit_file',
     'save_memory',
     'create_skill',
+    'delegate',
+    'web_fetch',
+    'browser_open',
+    'browser_snapshot',
+    'browser_click',
+    'browser_type',
+    'browser_screenshot',
+    'browser_close',
   ])
   for (const tool of TOOLS) {
     assert.ok(tool.description.length > 20, `${tool.name} needs a description`)
     assert.equal(tool.parameters.type, 'object')
-    assert.ok(Object.keys(tool.parameters.properties).length > 0)
+    assert.equal(typeof tool.parameters.properties, 'object')
   }
 })
 

@@ -77,6 +77,29 @@ export interface ToolStep {
   undone?: boolean
   /** True when this step ran without asking, because auto-approve is on. */
   auto?: boolean
+  /** A browser screenshot this step captured, as a data URL. Sent back to the model as an image. */
+  image?: string
+}
+
+/** What a model charges per million tokens, in USD. Estimates only. */
+export interface PricePer1M {
+  input: number
+  output: number
+}
+
+/** A prompt Hermes runs by itself on a timer (Settings → Tasks). */
+export interface ScheduledTask {
+  id: string
+  prompt: string
+  everyMinutes: number
+  folder: string | null
+  model: ModelRef
+  mode: ChatMode
+  enabled: boolean
+  createdAt: number
+  /** Epoch ms of the next run. */
+  nextRunAt: number
+  lastRunAt?: number
 }
 
 export interface ArtifactFile {
@@ -167,6 +190,10 @@ export interface Settings {
    * without asking each time. Off by default; phones never get tools at all.
    */
   autoApprove: boolean
+  /** Prompts that run themselves on a timer. */
+  tasks?: ScheduledTask[]
+  /** Per-model price overrides (USD per 1M tokens), keyed by model id, over the built-in estimates. */
+  modelPricing?: Record<string, PricePer1M>
 }
 
 export interface UpdateState {
@@ -293,6 +320,10 @@ export interface DesktopApi {
   readWorkspaceFile(folder: string, path: string): Promise<string>
   /** The folder's skills, for `/` commands in the composer. */
   listWorkspaceSkills(folder: string): Promise<SkillInfo[]>
+  /** The folder's uncommitted git changes, for `/diff`. Friendly text when it isn't a repo. */
+  folderDiff(folder: string): Promise<string>
+  /** Asks where to save a text file, then writes it. Resolves false when cancelled. */
+  saveTextFile(name: string, content: string): Promise<boolean>
 }
 
 export const CHAT_METHODS = [
@@ -329,6 +360,8 @@ export const DESKTOP_METHODS = [
   'listWorkspaceFiles',
   'readWorkspaceFile',
   'listWorkspaceSkills',
+  'folderDiff',
+  'saveTextFile',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

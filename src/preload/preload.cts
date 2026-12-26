@@ -43,6 +43,8 @@ const methods = [
   'listWorkspaceFiles',
   'readWorkspaceFile',
   'listWorkspaceSkills',
+  'folderDiff',
+  'saveTextFile',
   'setPlan',
 ]
 

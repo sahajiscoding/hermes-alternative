@@ -1,7 +1,8 @@
-import { memo, useDeferredValue, useMemo, useState } from 'react'
-import { Check, Copy, FileText, FolderDown, Pencil, RotateCcw } from 'lucide-react'
+import { memo, useDeferredValue, useEffect, useMemo, useState } from 'react'
+import { Check, Copy, FileText, FolderDown, Pencil, RotateCcw, Square, Volume2 } from 'lucide-react'
 import { extractArtifacts } from '../../shared/artifacts'
-import type { ArtifactFile, ChatMessage, ToolStep } from '../../shared/types'
+import { estimateCost, formatCost } from '../../shared/pricing'
+import type { ArtifactFile, ChatMessage, PricePer1M, ToolStep } from '../../shared/types'
 import { useCopy } from '../lib/copy'
 import { cn } from '../lib/utils'
 import { Button, IconButton, Modal, Problem, fieldClass } from '../ui'
@@ -108,6 +109,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   onApprove,
   onUndo,
   onSaveFiles,
+  pricing,
 }: {
   message: ChatMessage
   model: string
@@ -121,6 +123,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   onUndo?: (stepId: string) => void
   /** Ask where this reply’s files should live, then save them there. Absent on phones. */
   onSaveFiles?: (files: ArtifactFile[]) => void
+  /** Per-model price overrides, for the estimated cost beside the token count. */
+  pricing?: Record<string, PricePer1M>
 }) {
   // Lets typing and scrolling win over re-rendering a long reply on every chunk.
   const text = useDeferredValue(message.content)
@@ -128,6 +132,24 @@ export const AssistantMessage = memo(function AssistantMessage({
   const steps = message.steps ?? []
   const artifacts = useMemo(() => extractArtifacts(message.content), [message.content])
   const [saving, setSaving] = useState(false)
+  const [speaking, setSpeaking] = useState(false)
+  useEffect(() => () => window.speechSynthesis?.cancel(), [])
+  const toggleSpeech = () => {
+    const synth = window.speechSynthesis
+    if (speaking) {
+      synth.cancel()
+      setSpeaking(false)
+      return
+    }
+    const utterance = new SpeechSynthesisUtterance(spokenText(message.content))
+    utterance.lang = navigator.language
+    utterance.onend = () => setSpeaking(false)
+    utterance.onerror = () => setSpeaking(false)
+    synth.cancel()
+    synth.speak(utterance)
+    setSpeaking(true)
+  }
+  const cost = message.model ? estimateCost(message.model, message.usage, pricing) : undefined
   const [names, setNames] = useState<string[]>([])
   const canSave = !streaming && !!onSaveFiles && artifacts.length > 0 && !message.error
   const thinkingNow = streaming && !!thinking && !text
@@ -149,11 +171,12 @@ export const AssistantMessage = memo(function AssistantMessage({
         {message.usage && (message.usage.inputTokens != null || message.usage.outputTokens != null) && (
           <span
             className="shrink-0 text-xs text-muted tabular-nums"
-            title={`Tokens this reply used — ${message.usage.inputTokens?.toLocaleString() ?? '?'} in, ${message.usage.outputTokens?.toLocaleString() ?? '?'} out`}
+            title={`Tokens this reply used — ${message.usage.inputTokens?.toLocaleString() ?? '?'} in, ${message.usage.outputTokens?.toLocaleString() ?? '?'} out${cost != null ? ` · about ${formatCost(cost)} at listed prices` : ''}`}
           >
             {message.usage.inputTokens != null && `${shortNumber(message.usage.inputTokens)} in`}
             {message.usage.inputTokens != null && message.usage.outputTokens != null && ' · '}
             {message.usage.outputTokens != null && `${shortNumber(message.usage.outputTokens)} out`}
+            {cost != null && ` · ≈ ${formatCost(cost)}`}
           </span>
         )}
       </div>
@@ -167,6 +190,11 @@ export const AssistantMessage = memo(function AssistantMessage({
       {!streaming && (
         <div className={cn('mt-1.5 -ml-2 flex items-center gap-1', !last && revealed)}>
           {message.content && <CopyButton text={message.content} />}
+          {'speechSynthesis' in window && message.content && (
+            <IconButton label={speaking ? 'Stop reading' : 'Read aloud'} onClick={toggleSpeech}>
+              {speaking ? <Square className="fill-current" /> : <Volume2 />}
+            </IconButton>
+          )}
           {canSave && (
             <Button
               className="h-8 gap-1.5"
@@ -257,4 +285,17 @@ function activityOf(step: ToolStep): string {
 /** 1,234 → "1.2k", so a token count fits beside the model name. */
 function shortNumber(value: number): string {
   return value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value)
+}
+
+/** A reply as plain speech: code blocks are mentioned, not read out line by line. */
+function spokenText(content: string): string {
+  return content
+    .replace(/```[\s\S]*?```/g, ' (a code block is omitted) ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' (an image) ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/[*_>~|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 }

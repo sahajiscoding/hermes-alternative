@@ -1,4 +1,6 @@
 import crypto from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type {
   AppEvent,
   Attachment,
@@ -19,6 +21,7 @@ import { openWorkspace, type Workspace } from '../agent/workspace.js'
 import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
 import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
+import type { BrowserDriver } from './browser.js'
 import {
   ChatError,
   PROVIDERS,
@@ -40,6 +43,10 @@ const MAX_ROUNDS = 12
 /** Roughly 30k tokens of uncovered history triggers an automatic compaction. */
 const COMPACT_CHARS = 120_000
 const KEEP_TAIL = 4
+const execFileAsync = promisify(execFile)
+/** A helper's rounds and report size, so a delegate call stays a side errand, not a second chat. */
+const SUBAGENT_ROUNDS = 6
+const SUBAGENT_REPORT_CHARS = 8_000
 
 /** Phones may chat, but they may never touch the files on this PC. */
 export type Surface = 'desktop' | 'phone'
@@ -62,6 +69,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     private readonly credentials: CredentialStore,
     private readonly emit: (event: AppEvent) => void,
     private readonly fetcher: Fetch = fetch,
+    /** Drives the Hermes browser window for browser_* tools. Absent in tests that don't exercise it. */
+    private readonly browser: BrowserDriver | null = null,
   ) {}
 
   get busy(): boolean {
@@ -302,6 +311,33 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   /** The folder's skills for `/` commands. Refuses folders that can't be opened. */
   listWorkspaceSkills(folder: string): SkillInfo[] {
     return openWorkspace(folder).skills()
+  }
+
+  /** The folder's uncommitted git changes, for `/diff`. Friendly text when there is no repo. */
+  async folderDiff(folder: string): Promise<string> {
+    openWorkspace(folder)
+    const git = (args: string[]) =>
+      execFileAsync('git', ['-C', folder, ...args], { maxBuffer: 512 * 1024, timeout: 15_000 })
+    try {
+      await git(['rev-parse', '--is-inside-work-tree'])
+    } catch {
+      return `“${folder}” is not a git repository (or git is not installed), so there is no diff to show.`
+    }
+    const parts: string[] = []
+    try {
+      const { stdout } = await git(['status', '--short'])
+      parts.push(stdout.trim() ? `Status:\n${stdout.trim()}` : 'Nothing uncommitted.')
+    } catch {
+      // Status is a courtesy next to the diff itself.
+    }
+    try {
+      const { stdout } = await git(['diff', 'HEAD'])
+      const diff = stdout.trim()
+      parts.push(diff ? `Changes:\n${diff.slice(0, 60_000)}${diff.length > 60_000 ? '\n… (cut off)' : ''}` : '')
+    } catch (error) {
+      parts.push(`git diff failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return parts.filter(Boolean).join('\n\n')
   }
 
   /** One file's contents for an @-mention, capped. Paths outside the folder are refused. */
@@ -631,7 +667,13 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         step.result =
           call.name === 'run_command'
             ? 'The user did not allow this command. Do not run it; ask what they would prefer instead.'
-            : 'The user did not allow this change. Ask what they would prefer, or answer without touching the file.'
+            : call.name === 'delegate'
+              ? 'The user did not allow a helper to be sent. Do the looking yourself, or ask what they would prefer.'
+              : call.name.startsWith('browser_')
+                ? 'The user did not allow this browser action. Ask what they would prefer, or carry on without the browser.'
+                : call.name === 'web_fetch'
+                  ? 'The user did not allow this page to be fetched. Answer from what you already have.'
+                  : 'The user did not allow this change. Ask what they would prefer, or answer without touching the file.'
         this.announce(conversation)
         return
       }
@@ -640,6 +682,36 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         // Named as running, with output streamed in, rather than a bare wait.
         step.status = 'running'
         this.announce(conversation)
+      }
+      if (call.name === 'delegate') {
+        step.status = 'running'
+        this.announce(conversation)
+        const task = String(call.input.task ?? '').trim()
+        if (!task) throw new ChatError('delegate needs a “task” describing what the helper should look into.')
+        const model = answer.model ?? this.store.settings.model
+        if (!model) throw new ChatError('Choose a model first — the helper needs one.')
+        const lines: string[] = [`Helper: ${task}`]
+        step.result = lines.join('\n')
+        const summary = await this.runSubagent(workspace, model, task, signal, (line) => {
+          lines.push(line)
+          if (lines.length > 9) lines.splice(1, lines.length - 9)
+          step.result = lines.join('\n')
+          this.announce(conversation)
+        })
+        step.status = 'done'
+        step.result = summary
+        this.announce(conversation)
+        return
+      }
+      if (call.name.startsWith('browser_')) {
+        step.status = 'running'
+        this.announce(conversation)
+        const outcome = await this.browserTool(call)
+        step.status = 'done'
+        step.result = outcome.text
+        if (outcome.image) step.image = outcome.image
+        this.announce(conversation)
+        return
       }
       let announced = 0
       const outcome = await runTool(workspace, call.name, call.input, signal, (output) => {
@@ -659,6 +731,107 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       step.result = signal.aborted ? 'The reply was stopped before this was done.' : messageOf(error)
     }
     this.announce(conversation)
+  }
+
+  /** Runs one browser_* tool against the Hermes browser window. Screenshots come back as images too. */
+  private async browserTool(call: ToolCall): Promise<{ text: string; image?: string }> {
+    if (!this.browser) throw new ChatError('The Hermes browser is not available in this build.')
+    const input = call.input
+    switch (call.name) {
+      case 'browser_open':
+        return { text: await this.browser.open(needText(call, 'url')) }
+      case 'browser_snapshot':
+        return { text: await this.browser.snapshot() }
+      case 'browser_click':
+        return { text: await this.browser.click(needText(call, 'target')) }
+      case 'browser_type':
+        return {
+          text: await this.browser.type(needText(call, 'target'), String(input.text ?? ''), input.submit === true),
+        }
+      case 'browser_screenshot': {
+        const image = await this.browser.screenshot()
+        return { text: 'A screenshot of the Hermes browser window is attached for you to look at.', image }
+      }
+      case 'browser_close':
+        return { text: await this.browser.close() }
+      default:
+        throw new ChatError(`“${call.name}” is not a browser tool.`)
+    }
+  }
+
+  /**
+   * A delegate helper: its own short tool loop over read-only tools, ending
+   * in a report. It cannot write, run, delegate further, or use the browser —
+   * the parent chat approved the handoff, and that approval is the whole
+   * consent. Progress lines go to the delegate step as it works.
+   */
+  private async runSubagent(
+    workspace: Workspace,
+    model: ModelRef,
+    task: string,
+    signal: AbortSignal,
+    progress: (line: string) => void,
+  ): Promise<string> {
+    const provider = providerById(model.provider)
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
+    const context = agentContextOf(workspace, false, { plan: true } as unknown as Conversation)
+    const system = [
+      `You are a research helper inside the folder “${workspace.name}” in Hermes. You are read-only: list_files, glob_files, read_file and search_files are the only tools you have, and nothing you do can change a file or run a command.`,
+      'Explore properly — find the relevant files, read them, search for the details — then finish with a concise report that answers the task: the facts, the file paths, and anything uncertain. The chat that sent you will act on your report, so be specific and quote the exact names, lines and values that matter.',
+      context.files && `Project context and what this folder has learned:\n${context.files}`,
+      context.skills?.length &&
+        `Skills in this folder (read one when it fits):\n${context.skills.map((skill) => `- ${skill.name}: ${skill.description}`).join('\n')}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+    let tools: typeof TOOLS | undefined = TOOLS.filter(
+      (tool) => READ_ONLY_TOOLS.has(tool.name) && tool.name !== 'update_todos',
+    )
+    const messages: WireMessage[] = [{ role: 'user', content: task }]
+    let answer = ''
+    for (let round = 0; round < SUBAGENT_ROUNDS; round++) {
+      if (signal.aborted) throw new Error('stopped')
+      let text = ''
+      const calls: ToolCall[] = []
+      try {
+        const stream = streamReply(
+          provider,
+          credentials,
+          { model: model.id, system, messages, tools, signal },
+          this.fetcher,
+        )
+        for await (const chunk of stream) {
+          if (signal.aborted) throw new Error('stopped')
+          if (chunk.kind === 'text') text += chunk.text
+          else if (chunk.kind === 'toolCall') calls.push(chunk.call)
+        }
+      } catch (error) {
+        // A model that refuses tools still owes the parent an answer.
+        if (tools && refusesTools(error)) {
+          tools = undefined
+          continue
+        }
+        throw error
+      }
+      answer = text
+      if (calls.length === 0) break
+      messages.push({ role: 'assistant', content: text, toolCalls: calls })
+      for (const call of calls) {
+        if (signal.aborted) throw new Error('stopped')
+        const label = call.input.path ?? call.input.pattern ?? call.input.query ?? ''
+        progress(`· ${call.name}${label ? ` ${String(label)}` : ''}`)
+        let result: string
+        try {
+          result = (await runTool(workspace, call.name, call.input, signal)).result
+        } catch (error) {
+          result = messageOf(error)
+        }
+        messages.push({ role: 'tool', toolCallId: call.id, content: result })
+      }
+    }
+    const report = answer.trim()
+    return report ? report.slice(0, SUBAGENT_REPORT_CHARS) : '(the helper came back with nothing)'
   }
 
   /**
@@ -777,7 +950,14 @@ export function toWire(messages: ChatMessage[]): WireMessage[] {
         toolCalls: together.map((step) => ({ id: step.id, name: step.name, input: step.input })),
       })
       for (const step of together) {
-        wire.push({ role: 'tool', toolCallId: step.id, content: step.result ?? 'Nothing came back.' })
+        const image = step.image ? imagePartFrom(step.image) : undefined
+        wire.push({
+          role: 'tool',
+          toolCallId: step.id,
+          content: image
+            ? [{ type: 'text', text: step.result ?? 'Screenshot.' }, image]
+            : (step.result ?? 'Nothing came back.'),
+        })
       }
     }
     addText('assistant', entry.content.slice(cursor))
@@ -831,12 +1011,24 @@ function wireUserContent(entry: ChatMessage): string | WirePart[] {
     if (att.kind === 'text' && att.content) {
       text += `\n\n--- Attached file “${att.name}” ---\n${att.content}`
     } else if (att.kind === 'image' && att.dataUrl) {
-      const match = att.dataUrl.match(/^data:([^;]+);base64,([\s\S]*)$/)
-      if (match) parts.push({ type: 'image', mediaType: match[1], data: match[2] })
+      const part = imagePartFrom(att.dataUrl)
+      if (part) parts.push(part)
       else text += `\n\n[Attached image: ${att.name}]`
     }
   }
   return parts.length ? [{ type: 'text', text }, ...parts] : text
+}
+
+function needText(call: ToolCall, field: string): string {
+  const value = call.input[field]
+  if (typeof value !== 'string' || !value.trim()) throw new ChatError(`${call.name} needs “${field}”.`)
+  return value
+}
+
+/** A `data:` image URL as a wire part, when it parses as one. */
+function imagePartFrom(dataUrl: string): WirePart | undefined {
+  const match = dataUrl.match(/^data:([^;]+);base64,([\s\S]*)$/)
+  return match ? { type: 'image', mediaType: match[1], data: match[2] } : undefined
 }
 
 /** The covered turns, flattened for the summariser. Tool results ride along, trimmed. */

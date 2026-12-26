@@ -54,6 +54,9 @@ export function systemPrompt(mode: ChatMode, instructions: string, folder?: stri
       'Look around before guessing: list_files and glob_files to find things, read_file to read them, search_files to find text. For anything with several steps, call update_todos first and keep it current.',
       'Read a file before you change it, and keep changes small and exact with edit_file where you can.',
       'You can run commands with run_command — tests, builds, git, and installs such as “npm install”. One command per call, with a short timeout for quick ones.',
+      'For a side question that needs broad looking — searching much of the folder, reading several files, a second opinion — delegate it: a read-only helper explores and reports back, keeping your own context clean. Give it a precise, self-contained task.',
+      'For the web: web_fetch reads a page as text. When a page must be used rather than read, browser_open opens it in the Hermes browser window the user can watch; browser_snapshot lists what is on the page, browser_click and browser_type act on it, and browser_screenshot lets you see it as an image. Snapshot before acting and again after each action. To search the web, open a search engine in the browser. Every one of these waits for the user’s approval, so work step by step.',
+      'To control another app on this PC, launch it with run_command (for example Start-Process on Windows, or the app’s own CLI) and drive it from there — the user approves each command before it runs.',
       context?.autoApprove
         ? 'The user has turned on auto-approve: file changes and commands run immediately, without asking. Work steadily, but never run anything destructive, and never reach for credentials or keys.'
         : 'The user sees every file change and command before it happens and decides. Say in a line what you are about to do, then ask for the tool.',

@@ -14,6 +14,41 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
   const { busy, error, call } = useCall()
   const [instructions, setInstructions] = useState(settings.instructions)
   const [confirming, setConfirming] = useState(false)
+  const savedPricing = JSON.stringify(settings.modelPricing ?? {}, null, 2)
+  const [pricingText, setPricingText] = useState(savedPricing)
+  const [pricingError, setPricingError] = useState<string | null>(null)
+  const pricingChanged = pricingText !== savedPricing
+  const savePricing = (event: { preventDefault: () => void }) => {
+    event.preventDefault()
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(pricingText)
+    } catch {
+      setPricingError('That is not valid JSON — it should look like the example.')
+      return
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      setPricingError('Prices should be an object keyed by model id.')
+      return
+    }
+    for (const [model, price] of Object.entries(parsed as Record<string, unknown>)) {
+      const value = price as { input?: unknown; output?: unknown } | null
+      if (
+        !value ||
+        typeof value.input !== 'number' ||
+        typeof value.output !== 'number' ||
+        value.input < 0 ||
+        value.output < 0 ||
+        !Number.isFinite(value.input) ||
+        !Number.isFinite(value.output)
+      ) {
+        setPricingError(`“${model}” needs numeric input and output prices.`)
+        return
+      }
+    }
+    setPricingError(null)
+    void call(() => desktop.updateSettings({ modelPricing: parsed as Settings['modelPricing'] }))
+  }
   const changed = instructions !== settings.instructions
 
   return (
@@ -111,6 +146,34 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
           </Button>
         </div>
       </form>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="pricing">
+          Model pricing
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Replies show an estimated cost beside their token count, from built-in prices for well-known models.
+          Override any model here — USD per million tokens, keyed by the exact model id:
+        </p>
+        <form onSubmit={savePricing}>
+          <textarea
+            aria-label="Model pricing overrides (JSON)"
+            rows={4}
+            value={pricingText}
+            onChange={(event) => setPricingText(event.target.value)}
+            placeholder={'{\n  "gpt-4o": { "input": 2.5, "output": 10 }\n}'}
+            className={cn(fieldClass, 'mt-2 block resize-y font-mono text-xs')}
+          />
+          <div className="mt-2 flex items-center justify-between gap-4">
+            <p className="text-sm text-muted">
+              {pricingError ?? (pricingChanged ? 'Not saved yet' : 'Estimates only — providers bill differently')}
+            </p>
+            <Button type="submit" kind="primary" className="h-8" disabled={!pricingChanged || busy}>
+              Save prices
+            </Button>
+          </div>
+        </form>
+      </div>
 
       <Row title="Chat history" detail={chats === 0 ? 'There are no chats on this PC.' : `${chats} ${chats === 1 ? 'chat' : 'chats'}, stored on this PC only.`}>
         <Button kind="danger" className="h-8" disabled={chats === 0} onClick={() => setConfirming(true)}>

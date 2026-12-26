@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 import test from 'node:test'
-import { READ_ONLY_TOOLS } from '../dist-electron/main/agent/tools.js'
+import { READ_ONLY_TOOLS, runTool } from '../dist-electron/main/agent/tools.js'
+import { TaskRunner, isDue, nextRunAfter } from '../dist-electron/main/chat/tasks.js'
+import { estimateCost, formatCost, priceFor } from '../dist-electron/shared/pricing.js'
+import { conversationToMarkdown } from '../dist-electron/shared/export-chat.js'
 import { Workspace } from '../dist-electron/main/agent/workspace.js'
 import { PhoneServer } from '../dist-electron/main/phone/server.js'
 import { PushService } from '../dist-electron/main/phone/push.js'
@@ -327,4 +332,286 @@ test('skills list with paths, fallbacks, and the index stays as it was', async (
 
   // Folders that aren't folders are refused, like the other reads.
   assert.throws(() => chat.listWorkspaceSkills(path.join(root, 'main.py')))
+})
+
+// --- Web fetch ---------------------------------------------------------------
+
+test('web_fetch reads a page as text and refuses metadata and non-web addresses', async (t) => {
+  const root = project()
+  const workspace = new Workspace(root)
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(
+      '<html><head><title>T</title><style>.x{}</style></head><body><script>const secret = 1</script><h1>Hello</h1><p>Visible &amp; readable</p></body></html>',
+    )
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const { port } = server.address()
+
+  const out = await runTool(workspace, 'web_fetch', { url: `http://127.0.0.1:${port}/page` })
+  assert.match(out.result, /Visible & readable/)
+  assert.match(out.result, /Hello/)
+  assert.doesNotMatch(out.result, /secret/)
+
+  await assert.rejects(runTool(workspace, 'web_fetch', { url: 'http://169.254.169.254/latest/meta-data/' }), /Refusing/)
+  await assert.rejects(runTool(workspace, 'web_fetch', { url: 'file:///etc/passwd' }), /http and https/)
+  await assert.rejects(runTool(workspace, 'web_fetch', { url: 'not a url' }), /not a web address/)
+})
+
+// --- Subagents (delegate) ----------------------------------------------------
+
+/** Waits until a step in the last reply has the state a test is looking for. */
+function stepAt(store, conversationId, status, name) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + 4000
+    const check = () => {
+      const steps = store.get(conversationId)?.messages.at(-1)?.steps ?? []
+      const found = steps.find((step) => step.status === status && (!name || step.name === name))
+      if (found) return resolve(found)
+      if (Date.now() > deadline) return reject(new Error(`No step reached “${status}”. Saw: ${JSON.stringify(steps)}`))
+      setTimeout(check, 5)
+    }
+    check()
+  })
+}
+
+test('a delegate helper explores read-only, needs approval, and reports back', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const root = project()
+  provider.scripts = [
+    { toolCalls: [{ name: 'delegate', arguments: JSON.stringify({ task: 'What does main.py print?' }) }] },
+    { toolCalls: [{ name: 'read_file', arguments: JSON.stringify({ path: 'main.py' }) }] },
+    { chunks: ['main.py prints hello to stdout.'] },
+    { chunks: ['It prints hello.'] },
+  ]
+
+  const id = await chat.send({ text: 'Check main.py', model: OPENAI, mode: 'standard', workspace: root })
+  const step = await stepAt(store, id, 'waiting', 'delegate')
+  await chat.approveStep(id, step.id, true)
+  const conversation = await finished(id)
+
+  const delegateStep = conversation.messages.at(-1).steps.find((entry) => entry.name === 'delegate')
+  assert.equal(delegateStep.status, 'done')
+  assert.match(delegateStep.result, /prints hello/)
+  assert.equal(conversation.messages.at(-1).content, 'It prints hello.')
+  assert.equal(fs.readFileSync(path.join(root, 'main.py'), 'utf8'), 'print("hello")\n')
+
+  // The helper got its own read-only toolbox: no writes, no delegating, no browser.
+  const subagent = provider.requests.find((request) => request.body?.messages?.[0]?.content?.includes('research helper'))
+  assert.ok(subagent)
+  const names = toolNames(subagent)
+  assert.ok(names.includes('read_file'))
+  assert.equal(names.includes('write_file'), false)
+  assert.equal(names.includes('delegate'), false)
+  assert.equal(names.includes('browser_open'), false)
+  // …and it really read the file on its way to the report.
+  const fed =
+    provider.requests.some((request) =>
+      (request.body?.messages ?? []).some(
+        (message) => message.role === 'tool' && JSON.stringify(message.content).includes('print('),
+      ),
+    )
+  assert.ok(fed)
+})
+
+// --- Browser control ---------------------------------------------------------
+
+const fakeBrowser = () => {
+  const calls = []
+  return {
+    calls,
+    open: async (url) => (calls.push(['open', url]), `Title\n${url}`),
+    snapshot: async () => (calls.push(['snapshot']), '[0] link “Docs”'),
+    click: async (target) => (calls.push(['click', target]), 'Clicked'),
+    type: async (target, text, submit) => (calls.push(['type', target, text, submit]), 'Typed'),
+    screenshot: async () => (calls.push(['screenshot']), 'data:image/jpeg;base64,AAAA'),
+    close: async () => (calls.push(['close']), 'Closed'),
+  }
+}
+
+test('browser tools act only after approval, and a screenshot reaches the model as an image', async (t) => {
+  const browser = fakeBrowser()
+  const { chat, store, provider, finished } = await chatSetup(t, { browser })
+  await connect(chat)
+  const root = project()
+  provider.scripts = [
+    { toolCalls: [{ name: 'browser_open', arguments: JSON.stringify({ url: 'https://example.com/' }) }] },
+    { toolCalls: [{ name: 'browser_screenshot', arguments: '{}' }] },
+    { chunks: ['Done looking.'] },
+  ]
+
+  const id = await chat.send({
+    text: 'Open example.com and screenshot it',
+    model: OPENAI,
+    mode: 'standard',
+    workspace: root,
+  })
+  const open = await stepAt(store, id, 'waiting', 'browser_open')
+  assert.equal(browser.calls.length, 0) // nothing happened while waiting for the user
+  await chat.approveStep(id, open.id, true)
+
+  const shot = await stepAt(store, id, 'waiting', 'browser_screenshot')
+  await chat.approveStep(id, shot.id, true)
+  const conversation = await finished(id)
+
+  assert.deepEqual(browser.calls, [
+    ['open', 'https://example.com/'],
+    ['screenshot'],
+  ])
+  const step = conversation.messages.at(-1).steps.find((entry) => entry.name === 'browser_screenshot')
+  assert.equal(step.image, 'data:image/jpeg;base64,AAAA')
+  // The next round carried the picture to the model.
+  const round = provider.requests.find((request) => JSON.stringify(request.body?.messages ?? []).includes('image_url'))
+  assert.ok(round)
+})
+
+test('plan mode refuses the browser, like it refuses writes', async (t) => {
+  const browser = fakeBrowser()
+  const { chat, provider, finished } = await chatSetup(t, { browser })
+  await connect(chat)
+  const root = project()
+  provider.scripts = [
+    { toolCalls: [{ name: 'browser_open', arguments: JSON.stringify({ url: 'https://example.com/' }) }] },
+    { chunks: ['Understood, staying read-only.'] },
+  ]
+
+  const id = await chat.send({
+    text: 'Open example.com',
+    model: OPENAI,
+    mode: 'standard',
+    workspace: root,
+    plan: true,
+  })
+  const conversation = await finished(id)
+  const step = conversation.messages.at(-1).steps.find((entry) => entry.name === 'browser_open')
+  assert.equal(step.status, 'failed')
+  assert.match(step.result, /Plan mode is read-only/)
+  assert.deepEqual(browser.calls, [])
+})
+
+// --- Pricing -----------------------------------------------------------------
+
+test('prices match well-known models, overrides win, and unknown models stay unpriced', () => {
+  assert.deepEqual(priceFor('gpt-4o-mini'), { input: 0.15, output: 0.6 })
+  assert.deepEqual(priceFor('gpt-4o-2024-08-06'), { input: 2.5, output: 10 })
+  assert.deepEqual(priceFor('claude-sonnet-4-5'), { input: 3, output: 15 })
+  assert.deepEqual(priceFor('claude-3-5-haiku-latest'), { input: 0.8, output: 4 })
+  assert.deepEqual(priceFor('gemini-2.5-flash'), { input: 0.3, output: 2.5 })
+  assert.equal(priceFor('some-unknown-model'), undefined)
+  assert.deepEqual(priceFor('gpt-4o-mini', { 'gpt-4o-mini': { input: 1, output: 2 } }), { input: 1, output: 2 })
+
+  const cost = estimateCost({ provider: 'openai', id: 'gpt-4o-mini' }, { inputTokens: 1_000_000, outputTokens: 500_000 })
+  assert.ok(Math.abs(cost - 0.45) < 1e-9)
+  assert.equal(estimateCost({ provider: 'x', id: 'nope' }, { inputTokens: 10 }), undefined)
+  assert.equal(formatCost(0.0042), '$0.0042')
+  assert.equal(formatCost(1.2), '$1.20')
+})
+
+// --- Scheduled tasks ---------------------------------------------------------
+
+test('the task runner fires due tasks once and books the next run', async () => {
+  const now = 1_000_000
+  const base = {
+    prompt: 'Check the build',
+    everyMinutes: 60,
+    folder: null,
+    model: OPENAI,
+    mode: 'standard',
+    enabled: true,
+    createdAt: 0,
+  }
+  const dueTask = { ...base, id: 't1', nextRunAt: now - 1000 }
+  const laterTask = { ...base, id: 't2', prompt: 'Not yet', nextRunAt: now + 3_600_000 }
+  const pausedTask = { ...base, id: 't3', prompt: 'Paused', enabled: false, nextRunAt: now - 5000 }
+  assert.equal(isDue(dueTask, now), true)
+  assert.equal(isDue(laterTask, now), false)
+  assert.equal(isDue(pausedTask, now), false)
+  assert.equal(nextRunAfter(dueTask, now), now + 3_600_000)
+
+  let current = [dueTask, laterTask, pausedTask]
+  const sent = []
+  const runner = new TaskRunner({
+    tasks: () => current,
+    save: (all) => {
+      current = all
+    },
+    send: async (input) => {
+      sent.push(input)
+      return 'conv-1'
+    },
+    busy: () => false,
+    now: () => now,
+  })
+
+  await runner.tick()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].text, 'Check the build')
+  const fired = current.find((task) => task.id === 't1')
+  assert.equal(fired.lastRunAt, now)
+  assert.equal(fired.nextRunAt, now + 3_600_000)
+  assert.equal(current.find((task) => task.id === 't2').nextRunAt, laterTask.nextRunAt)
+
+  await runner.tick() // nothing new is due
+  assert.equal(sent.length, 1)
+})
+
+// --- /diff -------------------------------------------------------------------
+
+test('/diff shows uncommitted changes and says so when there is no repo', async (t) => {
+  const { chat } = await chatSetup(t)
+  const root = project()
+  assert.match(await chat.folderDiff(root), /not a git repository/)
+
+  const git = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
+  git(['init', '-q'])
+  git(['config', 'user.email', 'test@example.com'])
+  git(['config', 'user.name', 'Test'])
+  git(['add', '.'])
+  git(['commit', '-qm', 'init'])
+  fs.writeFileSync(path.join(root, 'main.py'), 'print("changed")\n')
+
+  const diff = await chat.folderDiff(root)
+  assert.match(diff, /main\.py/)
+  assert.match(diff, /changed/)
+  await assert.rejects(chat.folderDiff(path.join(root, 'main.py')))
+})
+
+// --- /export -----------------------------------------------------------------
+
+test('exporting a chat keeps words, attachments, tools and token counts', () => {
+  const markdown = conversationToMarkdown({
+    id: 'c1',
+    title: 'My chat',
+    pinned: false,
+    createdAt: 0,
+    updatedAt: 0,
+    busy: false,
+    mode: 'standard',
+    workspace: '/somewhere/project',
+    messages: [
+      {
+        id: '1',
+        role: 'user',
+        content: 'hi',
+        createdAt: 0,
+        attachments: [{ name: 'notes.txt', kind: 'text', size: 3, content: 'abc' }],
+      },
+      {
+        id: '2',
+        role: 'assistant',
+        content: 'done',
+        createdAt: 1,
+        model: OPENAI,
+        usage: { inputTokens: 10, outputTokens: 5 },
+        steps: [{ id: 's', name: 'read_file', input: { path: 'a.txt' }, at: 0, status: 'done', result: 'file contents' }],
+      },
+    ],
+  })
+  assert.match(markdown, /# My chat/)
+  assert.match(markdown, /## You/)
+  assert.match(markdown, /attached file: notes\.txt/)
+  assert.match(markdown, /tool read_file \(done\): file contents/)
+  assert.match(markdown, /Tokens: 10 in/)
 })

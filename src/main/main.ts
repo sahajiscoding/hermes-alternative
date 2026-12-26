@@ -7,6 +7,8 @@ import { createApi, eventForPhone } from './api.js'
 import { CredentialStore } from './chat/credentials.js'
 import type { Fetch } from './chat/providers.js'
 import { ChatService } from './chat/service.js'
+import { ElectronBrowserDriver } from './chat/browser.js'
+import { TaskRunner } from './chat/tasks.js'
 import { ChatStore } from './chat/store.js'
 import { PhoneServer } from './phone/server.js'
 import { PushService } from './phone/push.js'
@@ -40,8 +42,16 @@ function start(): void {
     keepAwake(chat.busy || phone.connected)
   }
 
-  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch)
+  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver())
   const push = new PushService(dataDir)
+  // Scheduled tasks: each due one starts a chat by itself; replies ping the user as usual.
+  const tasks = new TaskRunner({
+    tasks: () => store.settings.tasks ?? [],
+    save: (all) => store.saveSettings({ tasks: all }),
+    send: (input) => chat.send(input),
+    busy: (id) => store.get(id)?.busy ?? false,
+  })
+  tasks.start()
   // Ping the user the moment a step waits for them, or a reply lands, while they're looking elsewhere.
   chat.onNeedsYou = (kind, conversation) => {
     const title = kind === 'approval' ? 'Hermes needs your approval' : 'Hermes finished a reply'
@@ -69,7 +79,7 @@ function start(): void {
     call: (method, args) => api.fromPhone(method, args),
     onChange: (state) => emit({ type: 'phone', phone: state }),
   })
-  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder })
+  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile })
 
   async function onSettings(settings: Settings, patch: Partial<Settings>): Promise<void> {
     if (patch.theme) nativeTheme.themeSource = settings.theme
@@ -108,7 +118,10 @@ function start(): void {
   app.on('activate', () => {
     if (!mainWindow) void createWindow()
   })
-  app.on('before-quit', () => chat.shutdown())
+  app.on('before-quit', () => {
+    tasks.stop()
+    chat.shutdown()
+  })
 }
 
 /** Asks Windows for a folder the model is allowed to work in. */
@@ -119,6 +132,17 @@ async function pickFolder(): Promise<string | null> {
     properties: ['openDirectory'],
   })
   return result.canceled ? null : (result.filePaths[0] ?? null)
+}
+
+async function saveTextFile(name: string, content: string): Promise<boolean> {
+  const result = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+    title: 'Save chat as Markdown',
+    defaultPath: name,
+    filters: [{ name: 'Markdown text', extensions: ['md', 'txt'] }],
+  })
+  if (result.canceled || !result.filePath) return false
+  await fs.promises.writeFile(result.filePath, content, 'utf8')
+  return true
 }
 
 async function createWindow(): Promise<void> {  const window = new BrowserWindow({

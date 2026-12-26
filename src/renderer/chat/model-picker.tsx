@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { Popover } from 'radix-ui'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import type { ModelRef, ProviderState } from '../../shared/types'
@@ -12,10 +12,15 @@ interface Props {
   onChange: (model: ModelRef) => void
   onRefresh?: (provider: ProviderState) => void
   onManage?: () => void
+  /** Bump this to pop the picker open (the `/model` command). */
+  openSignal?: number
 }
 
-export function ModelPicker({ providers, value, onChange, onRefresh, onManage }: Props) {
+export function ModelPicker({ providers, value, onChange, onRefresh, onManage, openSignal }: Props) {
   const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (openSignal) setOpen(true)
+  }, [openSignal])
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger asChild>
