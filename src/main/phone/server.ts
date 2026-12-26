@@ -6,6 +6,7 @@ import fastifyStatic from '@fastify/static'
 import fastifyWebsocket, { type WebSocket } from '@fastify/websocket'
 import type { AppEvent, AppState, PhoneDevice, PhoneState } from '../../shared/types.js'
 import { readJson, writeJson } from '../files.js'
+import { PushService, type PushPayload } from './push.js'
 
 const FIRST_PORT = 4152
 const PORT_ATTEMPTS = 10
@@ -21,6 +22,8 @@ interface SavedDevice extends PhoneDevice {
 
 export interface PhoneServerOptions {
   dataDir: string
+  /** Web Push sender. Defaults to one on this data folder; `false` turns it off (tests). */
+  push?: PushService | false
   /** Folder with the built web UI. */
   rendererDir: string
   /** Runs one of the calls a phone may make. Must reject anything else. */
@@ -42,8 +45,10 @@ export class PhoneServer {
   private readonly devicesFile: string
   private devices: SavedDevice[]
   private readonly sockets = new Map<WebSocket, string>()
+  private readonly push: PushService | null
 
   constructor(private readonly options: PhoneServerOptions) {
+    this.push = options.push === false ? null : (options.push ?? new PushService(options.dataDir))
     this.devicesFile = path.join(options.dataDir, 'phones.json')
     this.devices = readJson<SavedDevice[]>(this.devicesFile) ?? []
   }
@@ -117,6 +122,11 @@ export class PhoneServer {
     for (const socket of this.sockets.keys()) socket.send(payload)
   }
 
+  /** Pings every subscribed phone. Safe to call when push is off. */
+  async notifyAll(payload: PushPayload): Promise<void> {
+    await this.push?.notifyAll(payload)
+  }
+
   private build(): FastifyInstance {
     const app = fastify({ bodyLimit: 1_000_000 })
     void app.register(fastifyWebsocket, { options: { maxPayload: 2_000_000 } })
@@ -172,6 +182,28 @@ export class PhoneServer {
           return { ok: true }
         }),
       )
+      routes.get('/sw.js', (_request, reply) =>
+        reply.header('cache-control', 'no-cache').header('content-type', 'application/javascript').sendFile('sw.js', this.options.rendererDir),
+      )
+      routes.get('/api/v1/push/public-key', (request, reply) =>
+        this.guard(request, reply, async () =>
+          this.push ? { publicKey: this.push.publicKey } : (() => { throw new ApiError(503, 'Push isn’t available.') })(),
+        ),
+      )
+      routes.post('/api/v1/push/subscribe', (request, reply) =>
+        this.guard(request, reply, async (device) => {
+          if (!this.push) throw new ApiError(503, 'Push isn’t available.')
+          this.push.subscribe(device.id, (request.body as { subscription?: never })?.subscription as never)
+          return { ok: true }
+        }),
+      )
+      routes.post('/api/v1/push/unsubscribe', (request, reply) =>
+        this.guard(request, reply, async () => {
+          if (!this.push) throw new ApiError(503, 'Push isn’t available.')
+          this.push.unsubscribe(String((request.body as { endpoint?: unknown })?.endpoint ?? ''))
+          return { ok: true }
+        }),
+      )
       routes.post('/api/v1/conversations/:id/approvals/:stepId', (request, reply) =>
         this.guard(request, reply, async () => {
           const { id, stepId } = request.params as { id: string; stepId: string }
@@ -202,14 +234,15 @@ export class PhoneServer {
   private async guard(
     request: { headers: Record<string, string | string[] | undefined> },
     reply: { status: (code: number) => { send: (body: unknown) => unknown } },
-    work: () => Promise<unknown>,
+    work: (device: SavedDevice) => Promise<unknown>,
     okStatus = 200,
   ) {
-    if (!this.deviceFor(request)) {
+    const device = this.deviceFor(request)
+    if (!device) {
       return reply.status(401).send({ error: 'Pair first: POST /api/pair with the PIN shown on the PC, then send the token as “Authorization: Bearer <token>”.' })
     }
     try {
-      return reply.status(okStatus).send(await work())
+      return reply.status(okStatus).send(await work(device))
     } catch (error) {
       if (error instanceof ApiError) return reply.status(error.status).send({ error: error.message })
       return reply.status(400).send({ error: (error as Error).message })

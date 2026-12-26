@@ -9,6 +9,7 @@ import type { Fetch } from './chat/providers.js'
 import { ChatService } from './chat/service.js'
 import { ChatStore } from './chat/store.js'
 import { PhoneServer } from './phone/server.js'
+import { PushService } from './phone/push.js'
 import { Updater, type Installer } from './updater.js'
 
 const UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000
@@ -40,26 +41,30 @@ function start(): void {
   }
 
   const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch)
+  const push = new PushService(dataDir)
   // Ping the user the moment a step waits for them, or a reply lands, while they're looking elsewhere.
   chat.onNeedsYou = (kind, conversation) => {
-    if (mainWindow && mainWindow.isFocused() && !mainWindow.isMinimized()) return
-    try {
-      const notice = new Notification({
-        title: kind === 'approval' ? 'Hermes needs your approval' : 'Hermes finished a reply',
-        body: conversation.title || 'Hermes',
-      })
-      notice.on('click', () => {
-        mainWindow?.show()
-        mainWindow?.focus()
-      })
-      notice.show()
-    } catch {
-      // Notifications are a courtesy; never let one break a reply.
+    const title = kind === 'approval' ? 'Hermes needs your approval' : 'Hermes finished a reply'
+    const body = conversation.title || 'Hermes'
+    if (!(mainWindow && mainWindow.isFocused() && !mainWindow.isMinimized())) {
+      try {
+        const notice = new Notification({ title, body })
+        notice.on('click', () => {
+          mainWindow?.show()
+          mainWindow?.focus()
+        })
+        notice.show()
+      } catch {
+        // Notifications are a courtesy; never let one break a reply.
+      }
     }
+    // Phones with closed tabs get the same ping over Web Push.
+    void phone.notifyAll({ title, body, tag: `${kind}-${conversation.id}`, url: '/mobile' })
   }
   const updater = new Updater(app.getVersion(), createInstaller(), (update) => emit({ type: 'update', update }), systemFetch)
   const phone = new PhoneServer({
     dataDir,
+    push,
     rendererDir,
     call: (method, args) => api.fromPhone(method, args),
     onChange: (state) => emit({ type: 'phone', phone: state }),
