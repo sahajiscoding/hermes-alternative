@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { ChatError } from '../chat/providers.js'
+import type { SkillInfo } from '../../shared/types.js'
 
 /** Folders nobody wants listed or searched. */
 const SKIP = new Set([
@@ -262,6 +263,11 @@ export class Workspace {
 
   /** The skills this folder has taught earlier sessions, name and one-line description. */
   skillsIndex(): { name: string; description: string }[] {
+    return this.skills().map(({ name, description }) => ({ name, description }))
+  }
+
+  /** The folder's skills with their paths, for `/` commands that attach one. */
+  skills(): SkillInfo[] {
     const dir = path.join(this.root, SKILLS_DIR)
     let folders: fs.Dirent[]
     try {
@@ -269,14 +275,18 @@ export class Workspace {
     } catch {
       return []
     }
-    const skills: { name: string; description: string }[] = []
+    const skills: SkillInfo[] = []
     for (const folder of folders.sort((a, b) => a.name.localeCompare(b.name))) {
       if (!folder.isDirectory()) continue
       const text = this.readExisting(`${SKILLS_DIR}/${folder.name}/SKILL.md`)
       if (text === null) continue
       const described = text.match(/^description:\s*(.+)$/m)?.[1]?.trim()
       const named = text.match(/^name:\s*(.+)$/m)?.[1]?.trim()
-      skills.push({ name: named || folder.name, description: described || 'A skill this folder taught earlier.' })
+      skills.push({
+        name: named || folder.name,
+        description: described || 'A skill this folder taught earlier.',
+        path: `${SKILLS_DIR}/${folder.name}/SKILL.md`,
+      })
     }
     return skills
   }

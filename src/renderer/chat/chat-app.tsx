@@ -6,9 +6,9 @@ import type { Client } from '../client'
 import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
 import { SettingsDialog, type Section } from '../settings/settings-dialog'
-import { Button, Confirm, Problem } from '../ui'
+import { Button, Confirm, Modal, Problem } from '../ui'
 import type { ChatActions } from './chat-menu'
-import { Composer } from './composer'
+import { Composer, type SlashCommand } from './composer'
 import { ModelPicker } from './model-picker'
 import { NewChat } from './new-chat'
 import { Sidebar } from './sidebar'
@@ -43,6 +43,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   /** Plan mode picked for a chat that hasn't started yet. Open chats carry their own. */
   const [pickedPlan, setPickedPlan] = useState(false)
   const [problem, setProblem] = useState<string | null>(null)
+  const [helpOpen, setHelpOpen] = useState(false)
   const drafts = useRef<Record<string, string>>({})
   const search = useRef<HTMLInputElement>(null)
 
@@ -236,6 +237,52 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const onCompact =
     desktop && openId ? () => void run(desktop.compactConversation(openId)) : undefined
 
+  // `/` commands, Claude Code style. Skills from the folder join in the composer.
+  const commands: SlashCommand[] = [
+    {
+      id: 'plan',
+      name: 'plan',
+      icon: 'plan',
+      description: plan
+        ? 'Turn plan mode off — Hermes may write and run again'
+        : 'Plan mode: read-only — explore and propose, change nothing',
+      run: onPlanToggle,
+    },
+    ...(openId && onCompact
+      ? [
+          {
+            id: 'compact',
+            name: 'compact',
+            icon: 'compact' as const,
+            description: 'Fold earlier turns into a summary',
+            run: onCompact,
+          },
+        ]
+      : []),
+    { id: 'new', name: 'new', icon: 'new', description: 'Start a new chat', run: () => open(null) },
+    ...(desktop
+      ? [
+          {
+            id: 'folder',
+            name: 'folder',
+            icon: 'folder' as const,
+            description: 'Choose the folder this chat works in',
+            run: onPickFolder,
+          },
+          {
+            id: 'settings',
+            name: 'settings',
+            icon: 'settings' as const,
+            description: 'Open Settings',
+            run: () => openSettings('general'),
+          },
+        ]
+      : []),
+    { id: 'help', name: 'help', icon: 'help', description: 'List what these commands do', run: () => setHelpOpen(true) },
+  ]
+  const loadSkills =
+    desktop && folder ? () => desktop.listWorkspaceSkills(folder) : undefined
+
   const draftKey = openId ?? 'new'
   const composer = (
     <Composer
@@ -254,6 +301,8 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       plan={plan}
       onPlanToggle={onPlanToggle}
       mentionApi={mentionApi}
+      commands={commands}
+      loadSkills={loadSkills}
       workspacePicker={
         <WorkspacePicker
           folder={folder}
@@ -385,6 +434,49 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           </div>
         </main>
       </div>
+
+      <Modal
+        title="Slash commands"
+        description="Type / at the start of a message. Enter runs the highlighted one instead of sending it."
+        open={helpOpen}
+        onClose={() => setHelpOpen(false)}
+        className="max-w-lg"
+      >
+        <div className="space-y-2 text-sm leading-relaxed">
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/plan</code> — toggle plan mode:
+            Hermes reads and proposes, but won’t change files or run commands.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/compact</code> — fold this
+            chat’s earlier turns into a summary it keeps working from.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/new</code> — start a fresh chat.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/folder</code> — choose the folder
+            this chat works in.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/settings</code> — open Settings.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/skill-name</code> — every skill in
+            this folder’s <code className="font-mono text-[13px]">.hermes/skills</code> becomes a command; picking one
+            attaches its instructions to your message.
+          </p>
+          <p className="text-muted">
+            And <code className="font-mono text-[13px]">@</code> anywhere in a message attaches a file from the
+            folder by name.
+          </p>
+        </div>
+        <div className="mt-5 flex justify-end">
+          <Button kind="primary" onClick={() => setHelpOpen(false)}>
+            Done
+          </Button>
+        </div>
+      </Modal>
 
       <Confirm
         open={deleting !== null}

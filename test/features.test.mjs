@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { READ_ONLY_TOOLS } from '../dist-electron/main/agent/tools.js'
+import { Workspace } from '../dist-electron/main/agent/workspace.js'
 import { PhoneServer } from '../dist-electron/main/phone/server.js'
 import { PushService } from '../dist-electron/main/phone/push.js'
 import { GOOD_KEY, OPENAI, chatSetup, tempDir } from './helpers.mjs'
@@ -282,4 +283,48 @@ test('paired phones can subscribe to push, and the worker is served', async (t) 
   })
   await phone.notifyAll({ title: 'After unsubscribe', body: 'Chat' })
   assert.equal(sent.length, 1)
+})
+
+// --- Skills for slash commands ---------------------------------------------
+
+test('skills list with paths, fallbacks, and the index stays as it was', async (t) => {
+  const { chat } = await chatSetup(t)
+  const root = project()
+  const skillDir = path.join(root, '.hermes', 'skills', 'cut-a-release')
+  fs.mkdirSync(skillDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(skillDir, 'SKILL.md'),
+    '---\nname: cut-a-release\ndescription: When shipping a new version.\n---\n1. Bump the version.\n',
+  )
+  const plainDir = path.join(root, '.hermes', 'skills', 'tidy-commits')
+  fs.mkdirSync(plainDir, { recursive: true })
+  fs.writeFileSync(path.join(plainDir, 'SKILL.md'), 'Just do tidy commits.\n')
+  fs.mkdirSync(path.join(root, '.hermes', 'skills', 'empty-dir'), { recursive: true })
+  fs.writeFileSync(path.join(root, '.hermes', 'skills', 'stray.txt'), 'not a skill')
+
+  const skills = chat.listWorkspaceSkills(root)
+  assert.deepEqual(skills, [
+    {
+      name: 'cut-a-release',
+      description: 'When shipping a new version.',
+      path: '.hermes/skills/cut-a-release/SKILL.md',
+    },
+    {
+      name: 'tidy-commits',
+      description: 'A skill this folder taught earlier.',
+      path: '.hermes/skills/tidy-commits/SKILL.md',
+    },
+  ])
+
+  // The prompt index is the same name/description list it always was.
+  assert.deepEqual(new Workspace(root).skillsIndex(), [
+    { name: 'cut-a-release', description: 'When shipping a new version.' },
+    { name: 'tidy-commits', description: 'A skill this folder taught earlier.' },
+  ])
+
+  // A skill picked from the slash menu attaches through the same capped read as @-files.
+  assert.match(chat.readWorkspaceFile(root, skills[0].path), /Bump the version/)
+
+  // Folders that aren't folders are refused, like the other reads.
+  assert.throws(() => chat.listWorkspaceSkills(path.join(root, 'main.py')))
 })
