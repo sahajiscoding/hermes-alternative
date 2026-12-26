@@ -199,6 +199,30 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     [desktop, openId, run],
   )
 
+  const exportChat = useCallback(() => {
+    if (!openId || !conversation) {
+      onError(new Error('Open a chat first — there is nothing to export yet.'))
+      return
+    }
+    const markdown = conversationToMarkdown(conversation)
+    const name = `${conversation.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'}.md`
+    void run(
+      (async () => {
+        if (desktop) {
+          await desktop.saveTextFile(name, markdown)
+        } else {
+          // A phone browser saves downloads itself.
+          const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown' }))
+          const link = document.createElement('a')
+          link.href = url
+          link.download = name
+          link.click()
+          URL.revokeObjectURL(url)
+        }
+      })(),
+    )
+  }, [conversation, desktop, onError, openId, run])
+
   if (!app) {
     return problem ? (
       <div className="grid h-dvh place-items-center p-6">
@@ -242,30 +266,6 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     desktop && openId ? () => void run(desktop.compactConversation(openId)) : undefined
 
   // `/` commands, Claude Code style. Skills from the folder join in the composer.
-  const exportChat = useCallback(() => {
-    if (!openId || !conversation) {
-      onError(new Error('Open a chat first — there is nothing to export yet.'))
-      return
-    }
-    const markdown = conversationToMarkdown(conversation)
-    const name = `${conversation.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'}.md`
-    void run(
-      (async () => {
-        if (desktop) {
-          await desktop.saveTextFile(name, markdown)
-        } else {
-          // A phone browser saves downloads itself.
-          const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown' }))
-          const link = document.createElement('a')
-          link.href = url
-          link.download = name
-          link.click()
-          URL.revokeObjectURL(url)
-        }
-      })(),
-    )
-  }, [conversation, desktop, onError, openId, run])
-
   const commands: SlashCommand[] = [
     {
       id: 'plan',
