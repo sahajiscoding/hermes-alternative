@@ -61,7 +61,7 @@ test('plan mode offers only read tools and refuses a write anyway', async (t) =>
   const step = conversation.messages.at(-1).steps.find((entry) => entry.name === 'write_file')
   assert.equal(step.status, 'failed')
   assert.match(step.result, /Plan mode is read-only/)
-  assert.equal(fs.readFileSync(path.join(root, 'main.py'), 'utf8'), 'print("hello")\n')
+  assert.equal(fs.readFileSync(path.join(root, 'main.py'), 'utf8').replace(/\r\n/g, '\n'), 'print("hello")\n')
   assert.equal(conversation.plan, true)
 
   const offered = toolNames(provider.requests.find((request) => request.body?.tools))
@@ -1377,6 +1377,8 @@ function gitRepo() {
   const root = tempDir()
   const git = (...args) => execFileSync('git', ['-c', 'safe.directory=*', ...args], { cwd: root, encoding: 'utf8' })
   git('init', '-q')
+  // Pin line endings so assertions compare bytes, not autocrlf settings.
+  git('config', 'core.autocrlf', 'false')
   git('config', 'user.email', 'test@example.com')
   git('config', 'user.name', 'Test')
   git('config', 'commit.gpgsign', 'false')
@@ -1390,7 +1392,7 @@ test('a daemon worktree forks, shows its diff, and merges back', async () => {
   const root = gitRepo()
   const info = await createDaemonWorktree(root, 'abcdef123456')
   assert.equal(info.branch, 'hermes/daemon-abcdef12')
-  assert.equal(fs.readFileSync(path.join(info.path, 'main.py'), 'utf8'), 'print("hello")\n')
+  assert.equal(fs.readFileSync(path.join(info.path, 'main.py'), 'utf8').replace(/\r\n/g, '\n'), 'print("hello")\n')
 
   fs.writeFileSync(path.join(info.path, 'new.txt'), 'from the daemon\n')
   const diff = await daemonWorktreeDiff(info)
@@ -1398,7 +1400,7 @@ test('a daemon worktree forks, shows its diff, and merges back', async () => {
   assert.match(diff, /from the daemon/)
 
   await mergeWorktreeBranch(info)
-  assert.equal(fs.readFileSync(path.join(root, 'new.txt'), 'utf8'), 'from the daemon\n')
+  assert.equal(fs.readFileSync(path.join(root, 'new.txt'), 'utf8').replace(/\r\n/g, '\n'), 'from the daemon\n')
   assert.equal(fs.existsSync(info.path), false)
   assert.equal(fs.readFileSync(path.join(root, 'main.py'), 'utf8'), 'print("hello")\n')
 })
@@ -1539,7 +1541,7 @@ test('a daemon can work in a git worktree and merge it back afterwards', async (
   assert.match(diff, /added\.txt/)
 
   await chat.mergeDaemonWorktree(id)
-  assert.equal(fs.readFileSync(path.join(root, 'added.txt'), 'utf8'), 'daemon work\n')
+  assert.equal(fs.readFileSync(path.join(root, 'added.txt'), 'utf8').replace(/\r\n/g, '\n'), 'daemon work\n')
   assert.equal(store.get(id).workspace, root)
   assert.equal(store.get(id).daemon.worktree, undefined)
   assert.equal(fs.existsSync(wtPath), false)
