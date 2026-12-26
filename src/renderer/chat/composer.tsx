@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { ArrowLeftRight, ArrowUp, AudioLines, Bot, Check, ChevronDown, CircleHelp, Clock, Download, Eye, FileText, FolderOpen, GitBranch, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, AudioLines, Bot, Check, ChevronDown, CircleHelp, Clock, Download, Eye, FileText, FolderOpen, GitBranch, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, WandSparkles, X } from 'lucide-react'
 import type { Attachment, ChatMode, SkillInfo } from '../../shared/types'
 import { MODES, modeInfo } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -70,9 +70,6 @@ interface Props {
   watchOn?: boolean
   watchImage?: string | null
   onWatchToggle?: (on: boolean) => void
-  /** Arena mode: the same message also goes to a second model. */
-  compareOn?: boolean
-  onCompareToggle?: () => void
 }
 
 export function Composer({
@@ -97,8 +94,6 @@ export function Composer({
   watchOn,
   watchImage,
   onWatchToggle,
-  compareOn,
-  onCompareToggle,
 }: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
@@ -642,21 +637,6 @@ export function Composer({
           >
             <Eye className="size-4" />
             <span className="max-sm:hidden">Watch</span>
-          </button>
-        )}
-        {onCompareToggle && (
-          <button
-            type="button"
-            onClick={onCompareToggle}
-            aria-pressed={Boolean(compareOn)}
-            title={compareOn ? 'Compare is on — each message also goes to the second model. Tap to turn it off.' : 'Compare two models: send the same message to a second model and keep the better answer.'}
-            className={cn(
-              'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:py-2',
-              compareOn ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
-            )}
-          >
-            <ArrowLeftRight className="size-4" />
-            <span className="max-sm:hidden">Compare</span>
           </button>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-3">
