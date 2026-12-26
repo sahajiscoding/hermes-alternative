@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -25,6 +26,12 @@ import type {
   MemoryEntry,
   MessageSearchHit,
   Project,
+  Chain,
+  ChainRunState,
+  GitStatus,
+  GitFileChange,
+  GitLogEntry,
+  TerminalSessionInfo,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
 import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
@@ -36,6 +43,8 @@ import { McpClient, McpManager } from './mcp.js'
 import type { Embedder } from '../agent/semantic.js'
 import { estimateCost, formatCost, priceFor } from '../../shared/pricing.js'
 import { redactSecrets, scanSecrets } from '../../shared/secrets.js'
+import { rankBySimilarity } from '../../shared/memory-similarity.js'
+import { conversationToMarkdown } from '../../shared/export-chat.js'
 import { TerminalSessions } from './terminals.js'
 import { AuditLog } from './audit.js'
 import {
@@ -571,7 +580,9 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     const key = credentials.key
     const base = credentials.baseUrl || provider.defaultBaseUrl
     const root = (provider.apiRoot?.(base) ?? base).replace(/\/+$/, '')
-    const embedModel = model.provider.startsWith('openrouter') ? 'openai/text-embedding-3-small' : 'text-embedding-3-small'
+    const embedModel =
+      this.store.settings.embeddingModel?.trim() ||
+      (model.provider.startsWith('openrouter') ? 'openai/text-embedding-3-small' : 'text-embedding-3-small')
     return async (texts: string[]) => {
       let response: Response
       try {
@@ -687,6 +698,316 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       parts.push(`git diff failed: ${error instanceof Error ? error.message : String(error)}`)
     }
     return parts.filter(Boolean).join('\n\n')
+  }
+
+  // ---- Git panel ----
+
+  private async gitRun(folder: string, args: string[], timeout = 30_000): Promise<string> {
+    openWorkspace(folder)
+    const { stdout } = await execFileAsync('git', ['-c', 'safe.directory=*', '-C', folder, ...args], {
+      maxBuffer: 1024 * 1024,
+      timeout,
+    })
+    return stdout
+  }
+
+  private gitError(error: unknown): ChatError {
+    const err = error as { stderr?: string; message?: string }
+    const detail = (err.stderr ?? err.message ?? String(error))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .slice(-3)
+      .join(' ')
+    return new ChatError(detail ? `git: ${detail}` : 'git failed.')
+  }
+
+  async gitStatus(folder: string): Promise<GitStatus> {
+    try {
+      await this.gitRun(folder, ['rev-parse', '--is-inside-work-tree'])
+    } catch {
+      return { isRepo: false, files: [], ahead: 0, behind: 0 }
+    }
+    let branch: string | undefined
+    try {
+      branch = (await this.gitRun(folder, ['branch', '--show-current'])).trim() || undefined
+    } catch {
+      // Detached HEAD and friends: the branch name is a courtesy.
+    }
+    const files = new Map<string, GitFileChange>()
+    try {
+      const out = await this.gitRun(folder, ['status', '--porcelain=v1', '--untracked-files=normal'])
+      for (const line of out.split('\n')) {
+        if (line.length < 4) continue
+        let path = line.slice(3).trim()
+        if (path.includes(' -> ')) path = path.split(' -> ').pop() ?? path
+        if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1)
+        const entry = files.get(path) ?? { path, staged: false, unstaged: false }
+        if (line[0] !== ' ' && line[0] !== '?') entry.staged = true
+        if (line[1] !== ' ') entry.unstaged = true
+        files.set(path, entry)
+      }
+    } catch {
+      // Status lines are a courtesy next to the commands that act on them.
+    }
+    let ahead = 0
+    let behind = 0
+    try {
+      const out = (await this.gitRun(folder, ['rev-list', '--left-right', '--count', '@{upstream}...HEAD'])).trim()
+      const [b, a] = out.split(/\s+/).map((n) => Number.parseInt(n, 10) || 0)
+      behind = b ?? 0
+      ahead = a ?? 0
+    } catch {
+      // No upstream configured.
+    }
+    return { isRepo: true, branch, files: [...files.values()], ahead, behind }
+  }
+
+  async gitDiff(folder: string, path: string, staged: boolean): Promise<string> {
+    if (!path.trim()) throw new ChatError('Which file?')
+    try {
+      const out = await this.gitRun(folder, ['diff', '--no-color', ...(staged ? ['--cached'] : []), '--', path])
+      if (out.trim()) return out.slice(0, 100_000)
+    } catch (error) {
+      throw this.gitError(error)
+    }
+    if (!staged) {
+      // Untracked files have no diff against HEAD; show them against /dev/null.
+      try {
+        const out = await this.gitRun(folder, ['diff', '--no-color', '--no-index', '--', '/dev/null', path], 15_000)
+        if (out.trim()) return out.slice(0, 100_000)
+      } catch (error) {
+        const stdout = (error as { stdout?: string }).stdout
+        if (stdout) return stdout.slice(0, 100_000)
+      }
+    }
+    return '(no diff)'
+  }
+
+  async gitLog(folder: string): Promise<GitLogEntry[]> {
+    try {
+      const out = await this.gitRun(folder, ['log', '-20', '--format=%h%x1f%s'])
+      return out
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => {
+          const [hash, subject] = line.split('\x1f')
+          return { hash: hash ?? '', subject: subject ?? '' }
+        })
+    } catch {
+      return []
+    }
+  }
+
+  async gitStage(folder: string, paths: string[], staged: boolean): Promise<void> {
+    const clean = [...new Set(paths.map((entry) => entry.trim()).filter(Boolean))].slice(0, 500)
+    if (!clean.length) throw new ChatError('Which files?')
+    try {
+      await this.gitRun(folder, staged ? ['add', '--', ...clean] : ['reset', '-q', '--', ...clean])
+    } catch (error) {
+      throw this.gitError(error)
+    }
+  }
+
+  async gitCommit(folder: string, message: string): Promise<void> {
+    const clean = message.trim().slice(0, 500)
+    if (!clean) throw new ChatError('Write a commit message first.')
+    try {
+      await this.gitRun(folder, ['-c', 'commit.gpgsign=false', 'commit', '-m', clean])
+    } catch (error) {
+      const err = error as { stderr?: string; message?: string }
+      const detail = `${err.stderr ?? ''} ${err.message ?? ''}`
+      if (!/empty ident|Please tell me who you are|user\.name|user\.email/i.test(detail)) throw this.gitError(error)
+      // No git identity on this machine: commit under a throwaway Hermes
+      // identity instead of failing. Setting a real one later is the user's call.
+      try {
+        await this.gitRun(folder, [
+          '-c',
+          'commit.gpgsign=false',
+          '-c',
+          'user.name=Hermes',
+          '-c',
+          'user.email=hermes@localhost',
+          'commit',
+          '-m',
+          clean,
+        ])
+      } catch (retryError) {
+        throw this.gitError(retryError)
+      }
+    }
+  }
+
+  async gitPush(folder: string): Promise<void> {
+    try {
+      await this.gitRun(folder, ['push'], 120_000)
+    } catch (error) {
+      throw this.gitError(error)
+    }
+  }
+
+  // ---- Terminal drawer (the same live sessions the agent tools drive) ----
+
+  terminalList(): TerminalSessionInfo[] {
+    return this.terminals
+      .list()
+      .map((info) => ({ name: info.name, running: info.running, exitCode: this.terminals.peek(info.name).exitCode }))
+  }
+
+  terminalStart(cwd: string | null): TerminalSessionInfo {
+    const dir = (cwd ?? '').trim() || this.store.settings.workspace || os.homedir()
+    const info = this.terminals.start(undefined, dir)
+    return { name: info.name, running: info.running, exitCode: null }
+  }
+
+  terminalRead(name: string): { output: string; running: boolean; exitCode: number | null } {
+    return this.terminals.peek(name)
+  }
+
+  terminalWrite(name: string, data: string): void {
+    this.terminals.write(name, data)
+  }
+
+  terminalKill(name: string): void {
+    this.terminals.kill(name)
+  }
+
+  /** Shows or hides the agent's browser window so the user can watch it browse. */
+  setBrowserVisible(show: boolean): void {
+    this.browser?.setVisible(show)
+  }
+
+  // ---- Prompt chains ----
+
+  async startChain(conversationId: string, chainId: string, input: string, surface: Surface = 'desktop'): Promise<void> {
+    const chain = (this.store.settings.chains ?? []).find((entry) => entry.id === chainId)
+    if (!chain) throw new ChatError('That chain no longer exists. It may have been deleted in Settings.')
+    if (!chain.steps.length) throw new ChatError('That chain has no steps yet.')
+    const model = this.store.settings.model
+    if (!model) throw new ChatError('Choose a model first (Settings → Models).')
+    const conversation = this.idle(conversationId)
+    conversation.chain = { chainId, stepIndex: 0, input: input.slice(0, 8000), outputs: [] }
+    this.changed(conversation)
+    this.chainAdvance(conversation, chain, model, surface)
+  }
+
+  async stopChain(conversationId: string): Promise<void> {
+    const conversation = this.store.get(conversationId)
+    if (!conversation?.chain) return
+    conversation.chain = undefined
+    conversation.messages.push(message('assistant', 'Chain stopped.'))
+    this.changed(conversation)
+  }
+
+  private chainStepText(chain: Chain, run: ChainRunState): string {
+    const step = chain.steps[run.stepIndex]!
+    const value = run.stepIndex === 0 ? run.input : (run.outputs[run.stepIndex - 1] ?? '')
+    return `[Chain “${chain.name}” · ${step.label || `step ${run.stepIndex + 1}`}] ${step.prompt.replaceAll('{{input}}', value)}`
+  }
+
+  private chainAdvance(conversation: Conversation, chain: Chain, model: ModelRef, surface: Surface): boolean {
+    const run = conversation.chain
+    if (!run) return false
+    if (run.stepIndex >= chain.steps.length) {
+      conversation.chain = undefined
+      conversation.messages.push(
+        message(
+          'assistant',
+          `Chain “${chain.name}” finished — ${run.outputs.length} step${run.outputs.length === 1 ? '' : 's'} done.`,
+        ),
+      )
+      this.audit?.record({ type: 'chain_done', conversationId: conversation.id, detail: chain.name })
+      this.changed(conversation)
+      return false
+    }
+    conversation.messages.push(message('user', this.chainStepText(chain, run)))
+    this.changed(conversation)
+    this.reply(conversation, model, surface)
+    return true
+  }
+
+  private chainAfterReply(conversation: Conversation, model: ModelRef, surface: Surface): boolean {
+    const run = conversation.chain
+    if (!run) return false
+    const chain = (this.store.settings.chains ?? []).find((entry) => entry.id === run.chainId)
+    const lastAssistant = [...conversation.messages].reverse().find((entry) => entry.role === 'assistant')
+    if (!chain || lastAssistant?.error) {
+      conversation.chain = undefined
+      conversation.messages.push(
+        message(
+          'assistant',
+          !chain
+            ? 'Chain stopped — the chain was deleted in Settings.'
+            : 'Chain stopped — a step failed. Fix the error, then start the chain again.',
+        ),
+      )
+      this.changed(conversation)
+      return false
+    }
+    run.outputs[run.stepIndex] = (lastAssistant?.content ?? '').trim().slice(0, 6000)
+    run.stepIndex++
+    if (
+      conversation.budgetUsd != null &&
+      conversation.budgetUsd > 0 &&
+      this.chatSpendUsd(conversation) >= conversation.budgetUsd
+    ) {
+      conversation.chain = undefined
+      conversation.messages.push(
+        message(
+          'assistant',
+          `Chain stopped — this chat reached its ${formatCost(conversation.budgetUsd)} budget (${formatCost(this.chatSpendUsd(conversation))} spent). Raise or remove the cap to resume.`,
+        ),
+      )
+      this.audit?.record({ type: 'chain_budget_stop', conversationId: conversation.id, detail: chain.name })
+      this.changed(conversation)
+      return false
+    }
+    this.changed(conversation)
+    return this.chainAdvance(conversation, chain, model, surface)
+  }
+
+  // ---- Sharing and applying code ----
+
+  /** Publishes a chat as a private GitHub Gist through the `gh` CLI, and resolves with its URL. */
+  async shareConversationGist(conversationId: string): Promise<string> {
+    const conversation = this.store.get(conversationId)
+    if (!conversation) throw new ChatError('That chat no longer exists.')
+    const markdown = conversationToMarkdown(conversation, this.store.settings.redactSecrets !== false)
+    const slug = conversation.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'chat'
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'hermes-gist-'))
+    const file = path.join(dir, `${slug}.md`)
+    try {
+      await fs.promises.writeFile(file, markdown)
+      const { stdout } = await execFileAsync('gh', ['gist', 'create', file, '--desc', `Hermes chat: ${conversation.title}`], {
+        timeout: 60_000,
+        maxBuffer: 64 * 1024,
+      })
+      const url = stdout.match(/https:\/\/gist\.github\.com\/\S+/)?.[0]
+      if (!url) throw new ChatError('GitHub didn’t return a link for the gist.')
+      this.audit?.record({ type: 'gist_share', conversationId, detail: url })
+      return url
+    } catch (error) {
+      if (error instanceof ChatError) throw error
+      const err = error as { code?: string; stderr?: string; message?: string }
+      const detail = (err.stderr ?? err.message ?? '').trim().split('\n').filter(Boolean).pop() ?? ''
+      if (err.code === 'ENOENT') throw new ChatError('The GitHub CLI (gh) isn’t installed. Install it from cli.github.com, run `gh auth login`, then share again.')
+      if (/auth|login|credential|token/i.test(detail)) throw new ChatError('GitHub needs you to sign in first: run `gh auth login` in a terminal, then share again.')
+      throw new ChatError(detail ? `Sharing failed: ${detail}` : 'Sharing failed.')
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+
+  /** Writes one code block from a reply into the chat's folder. Paths outside the folder are refused. */
+  async applyCodeBlock(conversationId: string, relPath: string, content: string): Promise<string> {
+    const conversation = this.store.get(conversationId)
+    if (!conversation) throw new ChatError('That chat no longer exists.')
+    const folder = conversation.workspace ?? this.store.settings.workspace
+    if (!folder) throw new ChatError('This chat has no folder. Pick one with the folder button, then apply the code.')
+    if (typeof content !== 'string' || !content) throw new ChatError('There’s no code to apply.')
+    const written = openWorkspace(folder).write(relPath, content)
+    this.audit?.record({ type: 'apply_code', conversationId, detail: written.path })
+    return written.path
   }
 
   /** One file's contents for an @-mention, capped. Paths outside the folder are refused. */
@@ -1038,10 +1359,18 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     this.emit({ type: 'settings', settings: this.store.settings })
   }
 
-  /** The memory block for system prompts: capped by count and characters. */
-  private memoryPrompt(): string | undefined {
+  /** The memory block for system prompts: capped by count and characters. With many facts and semantic recall on, the closest matches for this message win. */
+  private async memoryPrompt(query: string): Promise<string | undefined> {
     const entries = this.store.settings.memory ?? []
     if (!entries.length) return undefined
+    if (this.store.settings.memorySemantic !== false && entries.length > 30) {
+      try {
+        const semantic = await this.semanticMemory(query, entries)
+        if (semantic) return semantic
+      } catch {
+        // Embeddings unreachable: the newest-facts block below still works.
+      }
+    }
     const lines: string[] = []
     let chars = 0
     for (const entry of entries.slice(-120)) {
@@ -1050,6 +1379,34 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       if (chars > 6000) break
       lines.push(line)
     }
+    return lines.length ? lines.join('\n') : undefined
+  }
+
+  /** Embeds any facts missing vectors (persisting them), then picks the closest matches for `query` plus the freshest few. */
+  private async semanticMemory(query: string, entries: MemoryEntry[]): Promise<string | undefined> {
+    const embed = this.embedderFor(this.store.settings.model)
+    if (!embed || !query.trim()) return undefined
+    const missing = entries.filter((entry) => !entry.embedding?.length)
+    if (missing.length) {
+      const vectors = await embed(missing.map((entry) => entry.text))
+      missing.forEach((entry, index) => {
+        const vector = vectors[index]
+        if (vector?.length) entry.embedding = vector.map((n) => Math.round(n * 1e5) / 1e5)
+      })
+      this.store.saveSettings({ memory: entries })
+      this.emit({ type: 'settings', settings: this.store.settings })
+    }
+    const [queryVector] = await embed([query.slice(0, 2000)])
+    if (!queryVector?.length) return undefined
+    const picked: MemoryEntry[] = []
+    const seen = new Set<string>()
+    for (const entry of [...rankBySimilarity(entries, queryVector, (e) => e.embedding).slice(0, 20), ...entries.slice(-5)]) {
+      if (!seen.has(entry.id)) {
+        seen.add(entry.id)
+        picked.push(entry)
+      }
+    }
+    const lines = picked.map((entry) => `- ${entry.text}`)
     return lines.length ? lines.join('\n') : undefined
   }
 
@@ -1481,7 +1838,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
               conversation.mode,
               this.withProjectInstructions(conversation),
               workspace?.name,
-              agentContextOf(workspace, this.store.settings.autoApprove, conversation, this.memoryPrompt()),
+              agentContextOf(workspace, this.store.settings.autoApprove, conversation, await this.memoryPrompt([...history].reverse().find((m) => m.role === 'user')?.content ?? '')),
             ),
             messages: toWire([...history, answer]),
             tools: offerTools
@@ -1648,12 +2005,21 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
           conversation.fixLoop = { ...fixLoop, active: false }
           this.changed(conversation)
         }
+        // Prompt chains: record this step's reply, then run the next step.
+        if (conversation.chain) {
+          if (controller.signal.aborted) {
+            conversation.chain = undefined
+            this.changed(conversation)
+          } else if (this.chainAfterReply(conversation, model, surface)) return
+        }
         if (!answer.error && !controller.signal.aborted) {
           this.checkSpendAlerts()
           // Learn from ordinary exchanges only — loop goads would teach the wrong lessons.
           const prevUser = [...conversation.messages].slice(0, -1).reverse().find((entry) => entry.role === 'user')
           const loopRound =
-            prevUser?.content.startsWith('[Daemon round') || prevUser?.content.startsWith('[Fix loop round')
+            prevUser?.content.startsWith('[Daemon round') ||
+            prevUser?.content.startsWith('[Fix loop round') ||
+            prevUser?.content.startsWith('[Chain ')
           if (!loopRound) void this.learnFromReply(conversation, answer).catch(() => {})
         }
         if (!answer.error && !controller.signal.aborted) this.onNeedsYou?.('finished', conversation)

@@ -28,12 +28,16 @@ interface Parts {
   openTextFile?: () => Promise<string | null>
   /** Renders HTML to a PDF at a path the user picks. Same reason as above. */
   savePdf?: (name: string, html: string) => Promise<boolean>
-  /** Finishes a screen snip: crops the screen and starts a chat with the screenshot. Lives in main (Electron). */
-  finishSnip?: (rect: { x: number; y: number; width: number; height: number } | null) => Promise<string | null>
+  /** Crops the screen for a snip and returns the image as a data URL. Lives in main (Electron). */
+  prepareSnip?: (rect: { x: number; y: number; width: number; height: number }) => Promise<string | null>
+  /** Finishes a screen snip with a data URL: starts a chat with the screenshot. Lives in main (Electron). */
+  finishSnip?: (dataUrl: string | null) => Promise<string | null>
+  /** Opens a conversation in its own window. Lives in main (Electron). */
+  openChatWindow?: (conversationId: string) => void
 }
 
 /** Builds the calls the desktop window and paired phones are allowed to make. */
-export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf, finishSnip }: Parts) {
+export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf, prepareSnip, finishSnip, openChatWindow }: Parts) {
   const chooseFolder = pickFolder ?? (async () => null)
   const writeTextFile =
     saveTextFile ??
@@ -69,6 +73,8 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     searchAllMessages: (...args) => chat.searchAllMessages(...args),
     setProject: (...args) => chat.setProject(...args),
     setChatBudget: (...args) => chat.setChatBudget(...args),
+    startChain: (id, chainId, input) => chat.startChain(id, chainId, input, 'desktop'),
+    stopChain: (id) => chat.stopChain(id),
   }
 
   const desktopApi: DesktopApi = {
@@ -103,7 +109,8 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     startFixLoop: (...args) => chat.startFixLoop(...args),
     stopFixLoop: (...args) => chat.stopFixLoop(...args),
     openDaemonPr: (...args) => chat.openDaemonPr(...args),
-    finishSnip: async (rect) => (finishSnip ? finishSnip(rect) : null),
+    prepareSnip: async (rect) => (prepareSnip ? prepareSnip(rect) : null),
+    finishSnip: async (dataUrl) => (finishSnip ? finishSnip(dataUrl) : null),
     saveFiles: async (...args) => chat.saveFiles(...args),
     compactConversation: (...args) => chat.compactConversation(...args),
     listWorkspaceFiles: async (...args) => chat.listWorkspaceFiles(...args),
@@ -124,6 +131,24 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
       if (!savePdf) throw new Error('Saving PDFs is only available inside the Hermes desktop app.')
       return savePdf(...args)
     },
+    gitStatus: async (...args) => chat.gitStatus(...args),
+    gitDiff: async (...args) => chat.gitDiff(...args),
+    gitLog: async (...args) => chat.gitLog(...args),
+    gitStage: async (...args) => chat.gitStage(...args),
+    gitCommit: async (...args) => chat.gitCommit(...args),
+    gitPush: async (...args) => chat.gitPush(...args),
+    terminalList: async () => chat.terminalList(),
+    terminalStart: async (cwd) => chat.terminalStart(cwd),
+    terminalRead: async (name) => chat.terminalRead(name),
+    terminalWrite: async (name, data) => chat.terminalWrite(name, data),
+    terminalKill: async (name) => chat.terminalKill(name),
+    setBrowserVisible: async (show) => chat.setBrowserVisible(show),
+    openChatWindow: async (id) => {
+      if (!openChatWindow) throw new Error('Detached windows are only available inside the Hermes desktop app.')
+      openChatWindow(id)
+    },
+    shareConversationAsGist: async (id) => chat.shareConversationGist(id),
+    applyCodeBlock: async (...args) => chat.applyCodeBlock(...args),
   }
 
   // Phones talk plain HTTP on the local network, so they only get what the chat needs.
@@ -139,6 +164,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     setDaemon: (id, goal) => chat.setDaemon(id, goal, false, 'phone'),
     editMessage: (...args) => chat.editMessage(...args, 'phone'),
     regenerate: (...args) => chat.regenerate(...args, 'phone'),
+    startChain: (id, chainId, input) => chat.startChain(id, chainId, input, 'phone'),
     // A paired phone may answer a waiting prompt only when the PC owner said so.
     approveStep: (...args) =>
       store.settings.phoneApprovals

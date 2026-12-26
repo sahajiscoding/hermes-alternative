@@ -76,6 +76,17 @@ export class TerminalSessions {
     return { output, running: session.proc !== null, exitCode: session.exitCode }
   }
 
+  /** The whole buffer without consuming it (the terminal drawer polls this). */
+  peek(name: string): { output: string; running: boolean; exitCode: number | null } {
+    const session = this.require(name)
+    return { output: session.buffer, running: session.proc !== null, exitCode: session.exitCode }
+  }
+
+  /** Every session, open or finished, for the terminal drawer. */
+  list(): TerminalInfo[] {
+    return [...this.sessions.values()].map((session) => this.info(session))
+  }
+
   kill(name: string): void {
     const session = this.sessions.get((name ?? '').trim())
     if (!session) return

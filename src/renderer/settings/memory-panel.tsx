@@ -11,6 +11,7 @@ export function MemoryPanel({ desktop, settings }: { desktop: DesktopApi; settin
   const [clearing, setClearing] = useState(false)
   const entries = [...(settings.memory ?? [])].reverse()
   const autoLearn = settings.memoryAutoLearn !== false
+  const [embedModel, setEmbedModel] = useState(settings.embeddingModel ?? '')
 
   return (
     <>
@@ -25,6 +26,35 @@ export function MemoryPanel({ desktop, settings }: { desktop: DesktopApi; settin
           onChange={(checked) =>
             void call(() => desktop.updateSettings({ memoryAutoLearn: checked ? undefined : false }))
           }
+        />
+      </Row>
+
+      <Row
+        title="Recall by meaning"
+        detail="With more than 30 memories, Hermes scores each fact against your latest message (through your provider's embeddings endpoint) and carries only the closest matches — plus your five newest — into the prompt. Turn off to always carry the newest facts."
+      >
+        <Toggle
+          label="Semantic memory recall"
+          checked={settings.memorySemantic !== false}
+          disabled={busy}
+          onChange={(checked) =>
+            void call(() => desktop.updateSettings({ memorySemantic: checked ? undefined : false }))
+          }
+        />
+      </Row>
+
+      <Row
+        title="Embedding model"
+        detail="Optional override for the model that embeds memories and powers semantic search. Leave empty for your provider's default (text-embedding-3-small)."
+      >
+        <input
+          value={embedModel}
+          disabled={busy}
+          onChange={(event) => setEmbedModel(event.target.value)}
+          onBlur={() => void call(() => desktop.updateSettings({ embeddingModel: embedModel.trim() || undefined }))}
+          placeholder="text-embedding-3-small"
+          aria-label="Embedding model"
+          className={fieldClass}
         />
       </Row>
 

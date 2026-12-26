@@ -6,6 +6,7 @@ import type { ArtifactFile, ChatMessage, PricePer1M, ToolStep } from '../../shar
 import { useCopy } from '../lib/copy'
 import { cn } from '../lib/utils'
 import { Button, IconButton, Modal, Problem, fieldClass } from '../ui'
+import type { ApplyCodeDraft } from './markdown'
 import { Markdown } from './markdown'
 import { Thinking, ToolSteps } from './tool-steps'
 import { Wing } from './wing'
@@ -119,6 +120,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   onUndoTurn,
   onSaveFiles,
   onFork,
+  onApplyCode,
   pricing,
 }: {
   message: ChatMessage
@@ -137,6 +139,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   /** Ask where this reply’s files should live, then save them there. Absent on phones. */
   onSaveFiles?: (files: ArtifactFile[]) => void
   /** Per-model price overrides, for the estimated cost beside the token count. */
+  onApplyCode?: (draft: ApplyCodeDraft) => void
   pricing?: Record<string, PricePer1M>
 }) {
   // Lets typing and scrolling win over re-rendering a long reply on every chunk.
@@ -204,7 +207,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           onUndoTurn={onUndoTurn}
         />
       )}
-      {text && <Markdown text={text} />}
+      {text && <Markdown text={text} onApplyCode={onApplyCode} />}
       {message.error && <Problem className={cn(text && 'mt-3')}>{message.error}</Problem>}
       {message.cutOff === 'length' && (
         <p className="mt-3 text-sm text-muted">This reply reached the model’s length limit. Ask it to continue for the rest.</p>

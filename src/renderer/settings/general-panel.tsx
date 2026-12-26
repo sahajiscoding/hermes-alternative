@@ -1,6 +1,7 @@
 import { useState } from 'react'
-import type { DesktopApi, FolderProfile, ModelRef, PromptTemplate, ProviderState, Settings, Theme } from '../../shared/types'
+import type { Chain, DesktopApi, FolderProfile, ModelRef, PromptTemplate, ProviderState, Settings, Theme } from '../../shared/types'
 import { modelName } from '../lib/models'
+import { clampUiScale } from '../../shared/ui-scale'
 import { cn } from '../lib/utils'
 import { Button, Confirm, Problem, fieldClass } from '../ui'
 import { Row, useCall } from './settings-dialog'
@@ -72,6 +73,16 @@ export function GeneralPanel({
   const [monthlyText, setMonthlyText] = useState(settings.monthlyBudgetUsd ? String(settings.monthlyBudgetUsd) : '')
   const [templatesDraft, setTemplatesDraft] = useState<PromptTemplate[]>(settings.promptTemplates ?? [])
   const templatesDirty = JSON.stringify(templatesDraft) !== JSON.stringify(settings.promptTemplates ?? [])
+  const [chainsDraft, setChainsDraft] = useState<Chain[]>(settings.chains ?? [])
+  const chainsDirty = JSON.stringify(chainsDraft) !== JSON.stringify(settings.chains ?? [])
+  const cleanedChains = chainsDraft
+    .map((chain) => ({ ...chain, steps: chain.steps.filter((step) => step.prompt.trim()) }))
+    .filter((chain) => chain.name.trim() && chain.steps.length > 0)
+  const [scaleDraft, setScaleDraft] = useState(clampUiScale(settings.uiScale))
+  const commitScale = () => {
+    const value = clampUiScale(scaleDraft)
+    void call(() => desktop.updateSettings({ uiScale: value === 1 ? undefined : value }))
+  }
   const fallbackModels = settings.fallbackModels ?? []
   const connectedModels: ModelRef[] = providers
     .filter((provider) => provider.connected)
@@ -749,6 +760,148 @@ export function GeneralPanel({
               Save templates
             </Button>
           </div>
+        </div>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium">Chains</p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Multi-step prompts that run back to back in one chat: each step’s reply fills {'{{input}}'} in the next
+          step. The first step gets whatever you type when starting the run. Launch one from the Chain button in
+          the composer.
+        </p>
+        <div className="mt-3 space-y-3">
+          {chainsDraft.map((chain, index) => (
+            <div key={chain.id} className="space-y-2 rounded-xl border border-line p-3">
+              <div className="flex items-center gap-2">
+                <input
+                  value={chain.name}
+                  onChange={(event) =>
+                    setChainsDraft((current) =>
+                      current.map((entry, at) => (at === index ? { ...entry, name: event.target.value } : entry)),
+                    )
+                  }
+                  placeholder="Chain name — e.g. Draft & polish"
+                  aria-label="Chain name"
+                  className={fieldClass}
+                />
+                <Button
+                  className="h-8 shrink-0"
+                  aria-label={`Delete chain ${chain.name || index + 1}`}
+                  onClick={() => setChainsDraft((current) => current.filter((_, at) => at !== index))}
+                >
+                  Delete
+                </Button>
+              </div>
+              {chain.steps.map((step, at) => (
+                <div key={step.id} className="flex items-start gap-2">
+                  <input
+                    value={step.label}
+                    onChange={(event) =>
+                      setChainsDraft((current) =>
+                        current.map((entry, ci) =>
+                          ci === index
+                            ? { ...entry, steps: entry.steps.map((s, si) => (si === at ? { ...s, label: event.target.value } : s)) }
+                            : entry,
+                        ),
+                      )
+                    }
+                    placeholder="Step label"
+                    aria-label="Step label"
+                    className={`${fieldClass} w-32 shrink-0`}
+                  />
+                  <textarea
+                    value={step.prompt}
+                    onChange={(event) =>
+                      setChainsDraft((current) =>
+                        current.map((entry, ci) =>
+                          ci === index
+                            ? { ...entry, steps: entry.steps.map((s, si) => (si === at ? { ...s, prompt: event.target.value } : s)) }
+                            : entry,
+                        ),
+                      )
+                    }
+                    placeholder="Prompt for this step — {{input}} gets the previous step’s reply…"
+                    aria-label="Step prompt"
+                    rows={2}
+                    className={`${fieldClass} w-full resize-y`}
+                  />
+                  <Button
+                    className="h-8 shrink-0"
+                    aria-label={`Delete step ${at + 1}`}
+                    onClick={() =>
+                      setChainsDraft((current) =>
+                        current.map((entry, ci) =>
+                          ci === index ? { ...entry, steps: entry.steps.filter((_, si) => si !== at) } : entry,
+                        ),
+                      )
+                    }
+                  >
+                    ×
+                  </Button>
+                </div>
+              ))}
+              <Button
+                className="h-8"
+                onClick={() =>
+                  setChainsDraft((current) =>
+                    current.map((entry, ci) =>
+                      ci === index
+                        ? { ...entry, steps: [...entry.steps, { id: crypto.randomUUID(), label: '', prompt: '' }] }
+                        : entry,
+                    ),
+                  )
+                }
+              >
+                Add step
+              </Button>
+            </div>
+          ))}
+          <div className="flex gap-2">
+            <Button
+              className="h-8"
+              disabled={busy}
+              onClick={() =>
+                setChainsDraft((current) => [
+                  ...current,
+                  { id: crypto.randomUUID(), name: '', steps: [{ id: crypto.randomUUID(), label: '', prompt: '' }] },
+                ])
+              }
+            >
+              Add chain
+            </Button>
+            <Button
+              kind="primary"
+              className="h-8"
+              disabled={busy || !chainsDirty}
+              onClick={() => void call(() => desktop.updateSettings({ chains: cleanedChains.length ? cleanedChains : undefined }))}
+            >
+              Save chains
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium">Interface size</p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Scales text and spacing across Hermes. 100% is the natural size.
+        </p>
+        <div className="mt-3 flex items-center gap-3">
+          <input
+            type="range"
+            min={0.8}
+            max={1.4}
+            step={0.05}
+            value={scaleDraft}
+            onChange={(event) => setScaleDraft(Number(event.target.value))}
+            onPointerUp={commitScale}
+            onKeyUp={commitScale}
+            onBlur={commitScale}
+            aria-label="Interface size"
+            className="w-52 accent-blue"
+          />
+          <span className="font-mono text-sm">{Math.round(scaleDraft * 100)}%</span>
         </div>
       </div>
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { conversationToHtml, conversationToMarkdown } from '../../shared/export-chat'
 import { flushSync } from 'react-dom'
-import { FlaskConical, LayoutTemplate, PanelRight, Settings as SettingsIcon, X } from 'lucide-react'
+import { FlaskConical, LayoutTemplate, PanelRight, Settings as SettingsIcon, Workflow, X } from 'lucide-react'
 import type {
   Attachment,
   ChatMode,
@@ -18,12 +18,17 @@ import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
 import { SettingsDialog, type Section } from '../settings/settings-dialog'
 import { Button, Confirm, Modal, Problem, fieldClass } from '../ui'
+import { clampUiScale } from '../../shared/ui-scale'
+import { scanSecrets } from '../../shared/secrets'
 import { estimateCost, formatCost } from '../../shared/pricing'
 import type { ChatActions } from './chat-menu'
 import { Composer, type SlashCommand } from './composer'
 import { ModelPicker } from './model-picker'
 import { NewChat } from './new-chat'
 import { Sidebar } from './sidebar'
+import { GitPanel } from './git-panel'
+import { TerminalDrawer } from './terminal-drawer'
+import type { ApplyCodeDraft } from './markdown'
 import { Thread } from './thread'
 import { TopBar } from './top-bar'
 import { UpdateCard } from './update-card'
@@ -39,9 +44,11 @@ interface Props {
   online?: boolean
   /** Shown at the bottom of the sidebar on phones, where Settings isn’t available. */
   phoneFooter?: ReactNode
+  /** A conversation to open on mount (detached `?chat=<id>` windows). */
+  startConversationId?: string
 }
 
-export default function ChatApp({ client, online = true, phoneFooter }: Props) {
+export default function ChatApp({ client, online = true, phoneFooter, startConversationId }: Props) {
   const [openId, setOpenId] = useState<string | null>(null)
   /** The chat list slides over the chat in narrow windows and sits beside it in wide ones. */
   const [drawer, setDrawer] = useState(false)
@@ -108,12 +115,55 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       onExportPdf: client.desktop ? (id) => exportPdfById(id) : undefined,
       onProject: (id, projectId) => void run(client.setProject(id, projectId)),
       onBudget: (id) => openBudgetFor(id),
+      onDetach: client.desktop ? (id) => void run(client.desktop!.openChatWindow(id)) : undefined,
+      onShareGist: client.desktop
+        ? (id) => {
+            setGistUrl(undefined)
+            setGistError(undefined)
+            setGistFor(id)
+          }
+        : undefined,
       projects: app?.settings.projects ?? [],
     }),
     // exportChatById/exportPdfById/openBudgetFor are defined below with useCallback; the
     // closures only run on click, after they exist.
     [client, run, app?.settings.projects],
   )
+
+  // Interface size: the root font-size drives every rem (and thus most of the UI).
+  useEffect(() => {
+    document.documentElement.style.fontSize = `${16 * clampUiScale(app?.settings.uiScale)}px`
+  }, [app?.settings.uiScale])
+
+  // A detached window (`?chat=<id>`) opens straight into its conversation.
+  useEffect(() => {
+    if (startConversationId && client.desktop && !detachedStart.current) {
+      detachedStart.current = true
+      open(startConversationId)
+    }
+  }, [startConversationId, client, open])
+
+  const toggleWatch = () => {
+    if (!client.desktop) return
+    const next = !watchingBrowser
+    setWatchingBrowser(next)
+    void run(client.desktop.setBrowserVisible(next))
+  }
+
+  const shareGist = async () => {
+    if (!gistFor || !client.desktop) return
+    setGistBusy(true)
+    setGistError(undefined)
+    try {
+      const url = await client.desktop.shareConversationAsGist(gistFor)
+      setGistUrl(url)
+      await navigator.clipboard.writeText(url).catch(() => {})
+    } catch (e) {
+      setGistError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setGistBusy(false)
+    }
+  }
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -172,6 +222,19 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const [composerTick, setComposerTick] = useState(0)
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null)
   const [fixOpen, setFixOpen] = useState(false)
+  const [terminalOpen, setTerminalOpen] = useState(false)
+  const [gitOpen, setGitOpen] = useState(false)
+  const [watchingBrowser, setWatchingBrowser] = useState(false)
+  const [chainOpen, setChainOpen] = useState(false)
+  const [chainPick, setChainPick] = useState('')
+  const [chainInput, setChainInput] = useState('')
+  const [gistFor, setGistFor] = useState<string | null>(null)
+  const [gistUrl, setGistUrl] = useState<string>()
+  const [gistBusy, setGistBusy] = useState(false)
+  const [gistError, setGistError] = useState<string>()
+  const [applyDraft, setApplyDraft] = useState<ApplyCodeDraft | null>(null)
+  const [applyPath, setApplyPath] = useState('')
+  const detachedStart = useRef(false)
   const [fixCommand, setFixCommand] = useState('npm test')
   const [templateOpen, setTemplateOpen] = useState(false)
   const [templateTarget, setTemplateTarget] = useState<PromptTemplate | null>(null)
@@ -859,6 +922,156 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       </div>
     ) : null
 
+  const chainDef = conversation?.chain
+    ? (app.settings.chains ?? []).find((entry) => entry.id === conversation.chain!.chainId)
+    : undefined
+  const chainBanner =
+    desktop && conversation?.chain ? (
+      <div className="mb-2 flex items-center gap-2 rounded-xl border border-blue/40 bg-blue/5 px-3 py-2 text-sm">
+        <span className="size-2 shrink-0 animate-pulse rounded-full bg-blue" />
+        <span className="min-w-0 flex-1 truncate">
+          <span className="font-medium">Chain{chainDef ? ` “${chainDef.name}”` : ''}</span> — step{' '}
+          {conversation.chain.stepIndex + 1}
+          {chainDef ? ` of ${chainDef.steps.length}, running` : ' running'}
+        </span>
+        <button
+          type="button"
+          onClick={() => openId && void run(client.stopChain(openId))}
+          className="shrink-0 rounded-lg border border-blue/50 px-2.5 py-1 text-xs font-medium text-blue hover:bg-blue/10"
+        >
+          Stop
+        </button>
+      </div>
+    ) : null
+
+  const chainModal = chainOpen && openId && desktop && (
+    <Modal title="Run a chain" open onClose={() => setChainOpen(false)}>
+      <p className="text-sm leading-relaxed text-muted">
+        Each step runs as its own reply; its answer fills {'{{input}}'} in the next step. Stop the run any time from
+        the banner above the message box.
+      </p>
+      <div className="mt-3 space-y-2">
+        {(app.settings.chains ?? []).map((chain) => (
+          <button
+            key={chain.id}
+            type="button"
+            onClick={() => setChainPick(chain.id)}
+            className={cn(
+              'block w-full rounded-lg border px-3 py-2 text-left text-sm',
+              chain.id === chainPick ? 'border-blue bg-blue/5' : 'border-line hover:bg-hover',
+            )}
+          >
+            <span className="font-medium">{chain.name}</span>
+            <span className="text-muted">
+              {' '}
+              — {chain.steps.length} step{chain.steps.length === 1 ? '' : 's'}:{' '}
+              {chain.steps.map((step) => step.label || 'step').join(' → ')}
+            </span>
+          </button>
+        ))}
+      </div>
+      <textarea
+        value={chainInput}
+        onChange={(event) => setChainInput(event.target.value)}
+        rows={3}
+        placeholder="Starting input for step one (optional)"
+        aria-label="Chain starting input"
+        className={`${fieldClass} mt-3 w-full resize-y`}
+      />
+      <div className="mt-4 flex justify-end gap-2">
+        <Button className="h-9" onClick={() => setChainOpen(false)}>
+          Cancel
+        </Button>
+        <Button
+          kind="primary"
+          className="h-9"
+          disabled={!chainPick}
+          onClick={() => {
+            void run(client.startChain(openId, chainPick, chainInput))
+            setChainOpen(false)
+          }}
+        >
+          Run chain
+        </Button>
+      </div>
+    </Modal>
+  )
+
+  const gistModal = gistFor !== null && (
+    <Modal title="Share as a GitHub Gist" open onClose={() => setGistFor(null)}>
+      <p className="text-sm leading-relaxed text-muted">
+        Publishes this chat as a private Gist through the GitHub CLI (<code className="font-mono text-xs">gh</code>),
+        with likely secrets redacted when the scanner is on. Anyone with the link can read it.
+      </p>
+      {gistError && <Problem className="mt-3">{gistError}</Problem>}
+      {gistUrl ? (
+        <>
+          <p className="mt-3 text-sm">Gist created — its link is on your clipboard:</p>
+          <a
+            href={gistUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="mt-1 block truncate font-mono text-sm text-blue hover:brightness-110"
+          >
+            {gistUrl}
+          </a>
+          <div className="mt-4 flex justify-end">
+            <Button className="h-9" onClick={() => setGistFor(null)}>
+              Done
+            </Button>
+          </div>
+        </>
+      ) : (
+        <div className="mt-4 flex justify-end gap-2">
+          <Button className="h-9" onClick={() => setGistFor(null)}>
+            Cancel
+          </Button>
+          <Button kind="primary" className="h-9" disabled={gistBusy} onClick={() => void shareGist()}>
+            {gistBusy ? 'Sharing…' : 'Create gist'}
+          </Button>
+        </div>
+      )}
+    </Modal>
+  )
+
+  const applySecrets = applyDraft ? scanSecrets(applyDraft.code).length : 0
+  const applyModal = applyDraft !== null && openId && desktop && (
+    <Modal title="Apply code block" open onClose={() => setApplyDraft(null)}>
+      <p className="text-sm text-muted">Writes this code into your chat’s folder. Nothing runs — it’s just a file.</p>
+      <input
+        value={applyPath}
+        onChange={(event) => setApplyPath(event.target.value)}
+        aria-label="File path"
+        placeholder="src/example.ts"
+        className={`${fieldClass} mt-3 w-full`}
+      />
+      {applySecrets > 0 && (
+        <p className="mt-2 text-sm text-amber">
+          Heads up: this looks like it contains {applySecrets} secret{applySecrets === 1 ? '' : 's'} — they’ll land
+          in the file as-is.
+        </p>
+      )}
+      <pre className="mt-3 max-h-64 overflow-auto rounded-lg border border-line bg-ground px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre">
+        {applyDraft.code}
+      </pre>
+      <div className="mt-4 flex justify-end gap-2">
+        <Button className="h-9" onClick={() => setApplyDraft(null)}>
+          Cancel
+        </Button>
+        <Button
+          kind="primary"
+          className="h-9"
+          disabled={!applyPath.trim()}
+          onClick={async () => {
+            if (await run(desktop.applyCodeBlock(openId, applyPath.trim(), applyDraft.code))) setApplyDraft(null)
+          }}
+        >
+          Write file
+        </Button>
+      </div>
+    </Modal>
+  )
+
   const wtDiffModal = wtDiff !== null && (
     <Modal title="Daemon worktree changes" open onClose={() => setWtDiff(null)} className="max-w-3xl">
       <pre className="max-h-[60vh] overflow-auto rounded-lg border border-line bg-surface p-3 text-xs leading-relaxed whitespace-pre">
@@ -921,6 +1134,47 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             label: 'Chat budget…',
             hint: 'Cap estimated spend for this chat',
             run: () => openBudgetFor(openId),
+          },
+        ]
+      : []),
+    ...(openId && desktop
+      ? [
+          {
+            id: 'act-detach',
+            label: 'Open this chat in a new window',
+            hint: 'Action',
+            run: () => void run(desktop.openChatWindow(openId)),
+          },
+          {
+            id: 'act-watch',
+            label: watchingBrowser ? 'Hide the agent’s browser' : 'Watch the agent’s browser',
+            hint: 'Action',
+            run: () => toggleWatch(),
+          },
+          {
+            id: 'act-terminal',
+            label: 'Terminal drawer',
+            hint: 'Action',
+            run: () => setTerminalOpen((v) => !v),
+          },
+          {
+            id: 'act-git',
+            label: 'Git panel',
+            hint: 'Action',
+            run: () => setGitOpen((v) => !v),
+          },
+        ]
+      : []),
+    ...(openId && desktop && (app.settings.chains?.length ?? 0) > 0
+      ? [
+          {
+            id: 'act-chain',
+            label: 'Run a chain…',
+            hint: 'Action',
+            run: () => {
+              setChainPick((current) => current || (app.settings.chains ?? [])[0]?.id || '')
+              setChainOpen(true)
+            },
           },
         ]
       : []),
@@ -1032,6 +1286,21 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
               <span className="max-sm:hidden">Templates</span>
             </button>
           )}
+          {openId && (app.settings.chains?.length ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setChainPick((app.settings.chains ?? [])[0]?.id ?? '')
+                setChainInput('')
+                setChainOpen(true)
+              }}
+              title="Run a saved chain: steps that feed each other"
+              className={pillClass(Boolean(conversation?.chain))}
+            >
+              <Workflow className="size-4" />
+              <span className="max-sm:hidden">Chain</span>
+            </button>
+          )}
           {openId && desktop && folder && (
             <button
               type="button"
@@ -1091,6 +1360,12 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         onSidebar={() => setSidebar((shown) => !shown)}
         onDrawer={() => setDrawer(true)}
         onNew={() => open(null)}
+        terminalOpen={terminalOpen}
+        onTerminal={desktop ? () => setTerminalOpen((v) => !v) : undefined}
+        gitOpen={gitOpen}
+        onGit={desktop ? () => setGitOpen((v) => !v) : undefined}
+        watching={watchingBrowser}
+        onWatch={desktop ? () => toggleWatch() : undefined}
       />
 
       <div className="flex min-h-0 flex-1">
@@ -1191,6 +1466,14 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 onSaveFiles={desktop ? onSaveFiles : undefined}
                 onCompact={onCompact}
                 onFork={forkFrom}
+                onApplyCode={
+                  desktop
+                    ? (draft) => {
+                        setApplyDraft(draft)
+                        setApplyPath(draft.suggestedPath)
+                      }
+                    : undefined
+                }
                 pricing={app.settings.modelPricing}
               />
             ) : (
@@ -1218,6 +1501,10 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             )}
           </div>
 
+          {gitOpen && desktop && <GitPanel desktop={desktop} folder={folder} onClose={() => setGitOpen(false)} />}
+          {terminalOpen && desktop && (
+            <TerminalDrawer desktop={desktop} cwd={folder} onClose={() => setTerminalOpen(false)} />
+          )}
           <div className={cn('mx-auto w-full max-w-3xl px-3 sm:px-6', openId && 'pb-[max(1rem,env(safe-area-inset-bottom))]')}>
             {problem && (
               <Problem className={openId ? 'mb-2' : 'mb-4'} onDismiss={() => setProblem(null)}>
@@ -1228,6 +1515,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
               <>
                 {daemonBanner}
                 {fixBanner}
+                {chainBanner}
                 {composer}
               </>
             )}
@@ -1487,6 +1775,9 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       {client.desktop && app.update && app.phone && (
         <>
         {wtDiffModal}
+          {chainModal}
+          {gistModal}
+          {applyModal}
         {paletteEl}
         <SettingsDialog
           desktop={client.desktop}

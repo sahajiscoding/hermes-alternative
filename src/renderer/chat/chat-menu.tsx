@@ -1,6 +1,6 @@
 import { useState, useRef, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { Check, FileText, FileDown, FolderKanban, Globe, Pencil, Pin, PinOff, Tags, Trash2, Wallet } from 'lucide-react'
+import { AppWindow, Check, FileText, FileDown, FolderKanban, Globe, Pencil, Pin, PinOff, Share2, Tags, Trash2, Wallet } from 'lucide-react'
 import type { ConversationSummary, Project } from '../../shared/types'
 import { cn } from '../lib/utils'
 import { Button, MenuItem, Modal, fieldClass, popupClass } from '../ui'
@@ -19,6 +19,10 @@ export interface ChatActions {
   onProject?: (id: string, projectId: string | null) => void
   /** Opens the chat-budget editor for a chat. */
   onBudget?: (id: string) => void
+  /** Opens the chat in its own detached window. Desktop only. */
+  onDetach?: (id: string) => void
+  /** Shares the chat as a GitHub Gist. Desktop only. */
+  onShareGist?: (id: string) => void
 }
 
 /** Rename, pin and delete. `children` is the button that opens it. */
@@ -69,6 +73,16 @@ export function ChatMenu({ chat, actions, onStartRename, children }: {
           {actions.onExportPdf && (
             <MenuItem onSelect={() => actions.onExportPdf?.(chat.id)}>
               <FileDown /> Export PDF
+            </MenuItem>
+          )}
+          {actions.onDetach && (
+            <MenuItem onSelect={() => actions.onDetach?.(chat.id)}>
+              <AppWindow /> Open in new window
+            </MenuItem>
+          )}
+          {actions.onShareGist && (
+            <MenuItem onSelect={() => actions.onShareGist?.(chat.id)}>
+              <Share2 /> Share as Gist…
             </MenuItem>
           )}
           <MenuItem onSelect={() => actions.onDelete(chat)} className="text-red [&_svg]:text-red">
