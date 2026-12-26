@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 import test from 'node:test'
-import { runTool, TOOLS } from '../dist-electron/main/agent/tools.js'
+import { NO_FOLDER_TOOLS, runTool, TOOLS } from '../dist-electron/main/agent/tools.js'
 import { Workspace } from '../dist-electron/main/agent/workspace.js'
 import { ChatError } from '../dist-electron/main/chat/providers.js'
 import { toWire } from '../dist-electron/main/chat/service.js'
@@ -542,6 +543,71 @@ test('with no folder, the agent builds first and the folder is chosen afterwards
   // Saving still can't escape the folder the user picked.
   assert.throws(() => chat.saveFiles(root, [{ path: '../evil.ts', content: 'x' }]), /outside/)
   assert.throws(() => chat.saveFiles(root, []), /nothing to save/)
+})
+
+test('a chat with no folder is offered the web tools — and only those', async (t) => {
+  const { chat, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  provider.script = { chunks: ['Plain answer.'] }
+
+  const id = await chat.send({ text: 'Look at this site for me: http://example.com/', model: OPENAI, mode: 'standard' })
+  const conversation = await finished(id)
+  assert.equal(conversation.workspace, null)
+
+  const request = provider.requests.at(-1).body
+  const names = request.tools.map((tool) => tool.function?.name ?? tool.name)
+  assert.deepEqual(
+    names,
+    TOOLS.filter((tool) => NO_FOLDER_TOOLS.has(tool.name)).map((tool) => tool.name),
+  )
+  assert.equal(names.includes('read_file'), false)
+  assert.equal(names.includes('write_file'), false)
+  assert.equal(names.includes('run_command'), false)
+  // And the prompt says the web is reachable, instead of claiming there is no internet.
+  assert.match(request.messages[0].content, /web_fetch reads a page as text/)
+})
+
+test('a chat with no folder can fetch a page; a file tool it invents is still refused', async (t) => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end('<html><body><h1>Red Marker</h1><p>Reverse me</p></body></html>')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const url = `http://127.0.0.1:${server.address().port}/`
+
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  store.saveSettings({ autoApprove: true })
+  provider.scripts = [
+    { chunks: ['Reading the site.'], toolCalls: [{ name: 'web_fetch', arguments: JSON.stringify({ url }) }] },
+    { chunks: ['Here is what the site says.'] },
+  ]
+
+  const id = await chat.send({ text: `Reverse engineer ${url}`, model: OPENAI, mode: 'standard' })
+  const conversation = await finished(id)
+  assert.equal(conversation.workspace, null)
+  assert.equal(conversation.messages[1].steps[0].name, 'web_fetch')
+  assert.equal(conversation.messages[1].steps[0].status, 'done')
+  assert.match(conversation.messages[1].steps[0].result, /Reverse me/)
+  // The page text really went back to the model for the next round.
+  assert.match(provider.requests.at(-1).body.messages.at(-1).content, /Reverse me/)
+
+  // runTool itself serves the web with no folder, and refuses everything else there.
+  const out = await runTool(null, 'web_fetch', { url })
+  assert.match(out.result, /Red Marker/)
+  await assert.rejects(runTool(null, 'read_file', { path: 'main.py' }), /needs a folder/)
+  await assert.rejects(runTool(null, 'run_command', { command: 'echo hi' }), /needs a folder/)
+
+  // A model that invents a file tool in a folder-less chat gets a refusal, not a crash.
+  provider.scripts = [
+    { chunks: ['Writing now.'], toolCalls: [{ name: 'write_file', arguments: JSON.stringify({ path: 'x.txt', content: 'x' }) }] },
+    { chunks: ['I need a folder first.'] },
+  ]
+  const id2 = await chat.send({ text: 'Write x.txt for me', model: OPENAI, mode: 'standard' })
+  const second = await finished(id2)
+  assert.equal(second.messages[1].steps[0].status, 'failed')
+  assert.match(second.messages[1].steps[0].result, /needs a folder/)
 })
 
 test('a running command streams its output instead of going quiet', async () => {
