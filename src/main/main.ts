@@ -8,6 +8,7 @@ import { CredentialStore } from './chat/credentials.js'
 import type { Fetch } from './chat/providers.js'
 import { ChatService } from './chat/service.js'
 import { ElectronBrowserDriver, ElectronScreenDriver } from './chat/browser.js'
+import { ElectronDesktopDriver } from './chat/desktop.js'
 import { TaskRunner } from './chat/tasks.js'
 import { ChatStore } from './chat/store.js'
 import { PhoneServer } from './phone/server.js'
@@ -42,7 +43,7 @@ function start(): void {
     keepAwake(chat.busy || phone.connected)
   }
 
-  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver(), new ElectronScreenDriver())
+  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver(), new ElectronScreenDriver(), new ElectronDesktopDriver())
   const push = new PushService(dataDir)
   // Scheduled tasks: each due one starts a chat by itself; replies ping the user as usual.
   const tasks = new TaskRunner({

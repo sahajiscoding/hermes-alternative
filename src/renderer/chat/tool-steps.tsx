@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bot, Brain, Camera, Check, ChevronRight, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
+import { AppWindow, ArrowUpDown, Bot, Brain, Camera, Check, ChevronRight, Command, Crosshair, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
 import { lineDiff, onlyChanges } from '../lib/diff'
 import { cn } from '../lib/utils'
@@ -71,6 +71,13 @@ const ICONS: Record<string, typeof FileText> = {
   app_screenshot: Camera,
   create_image: ImagePlus,
   web_search: Earth,
+  desktop_launch: AppWindow,
+  desktop_snapshot: Eye,
+  desktop_click: MousePointerClick,
+  desktop_type: Keyboard,
+  desktop_hotkey: Command,
+  desktop_click_xy: Crosshair,
+  desktop_scroll: ArrowUpDown,
 }
 
 const VERBS: Record<string, string> = {
@@ -95,6 +102,13 @@ const VERBS: Record<string, string> = {
   app_screenshot: 'Looked at',
   create_image: 'Made an image',
   web_search: 'Searched the web for',
+  desktop_launch: 'Opened',
+  desktop_snapshot: 'Looked at the controls in',
+  desktop_click: 'Clicked',
+  desktop_type: 'Typed into',
+  desktop_hotkey: 'Pressed',
+  desktop_click_xy: 'Clicked the screen at',
+  desktop_scroll: 'Scrolled',
 }
 
 /** The files a reply touched, and any change still waiting for an answer. */
@@ -161,6 +175,18 @@ function Step({
                             ? `“${String(step.input.prompt ?? '')}”`
                             : step.name === 'web_search'
                               ? `“${String(step.input.query ?? '')}”`
+                              : step.name === 'desktop_launch'
+                                ? String(step.input.app ?? 'an app')
+                                : step.name === 'desktop_snapshot'
+                                  ? String(step.input.target ?? 'the focused window')
+                                  : step.name === 'desktop_click' || step.name === 'desktop_type'
+                                    ? `[${String(step.input.target ?? '?')}]`
+                                    : step.name === 'desktop_hotkey'
+                                      ? String(step.input.keys ?? '')
+                                      : step.name === 'desktop_click_xy'
+                                        ? `${String(step.input.x ?? '?')}, ${String(step.input.y ?? '?')}`
+                                        : step.name === 'desktop_scroll'
+                                          ? String(step.input.direction ?? '')
                               : step.name.startsWith('mcp_')
                                 ? step.name.replace(/^mcp_/, '').replace(/_/g, ' ')
                         : `${VERBS[step.name] ?? step.name} ${name ?? 'the folder'}`
@@ -189,6 +215,7 @@ function Step({
                   step.name === 'web_search' ||
                   step.name === 'app_screenshot' ||
                   step.name === 'create_image' ||
+                  step.name.startsWith('desktop_') ||
                   step.name.startsWith('mcp_')
                 ? 'Not done: '
                 : 'Not changed: '
@@ -271,6 +298,13 @@ const PERMISSION_NAMES = new Set([
   'app_screenshot',
   'create_image',
   'web_search',
+  'desktop_launch',
+  'desktop_snapshot',
+  'desktop_click',
+  'desktop_type',
+  'desktop_hotkey',
+  'desktop_click_xy',
+  'desktop_scroll',
 ])
 
 /** The words for asking before a step happens, by what kind of step it is. */
@@ -286,6 +320,11 @@ function approvalWords(step: ToolStep): { question: string; yes: string; no: str
   if (step.name === 'create_image') return { question: 'Generate this image?', yes: 'Make it', no: 'Don’t make it' }
   if (step.name.startsWith('mcp_'))
     return { question: 'Let Hermes use this tool server?', yes: 'Allow it', no: 'Don’t allow it' }
+  if (step.name === 'desktop_launch') return { question: 'Open this app?', yes: 'Open it', no: 'Don’t open it' }
+  if (step.name === 'desktop_snapshot')
+    return { question: 'Let Hermes read this window’s controls?', yes: 'Show them', no: 'Don’t show them' }
+  if (step.name.startsWith('desktop_'))
+    return { question: 'Let Hermes do this in your app?', yes: 'Allow it', no: 'Don’t allow it' }
   return { question: 'Let this change be made?', yes: 'Make the change', no: 'Don’t change it' }
 }
 

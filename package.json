@@ -1,6 +1,6 @@
 {
   "name": "hermes-alternative",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "Desktop AI chat for Windows. Bring your own API keys or run local models.",
   "author": "sahajiscoding",
   "main": "dist-electron/main/main.js",

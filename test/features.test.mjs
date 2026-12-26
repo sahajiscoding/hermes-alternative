@@ -10,6 +10,7 @@ import { estimateCost, formatCost, priceFor } from '../dist-electron/shared/pric
 import { conversationToMarkdown } from '../dist-electron/shared/export-chat.js'
 import { Workspace } from '../dist-electron/main/agent/workspace.js'
 import { sanitizeDownloadName } from '../dist-electron/main/chat/download-name.js'
+import { ElectronDesktopDriver, parseHotkey } from '../dist-electron/main/chat/desktop.js'
 import { PhoneServer } from '../dist-electron/main/phone/server.js'
 import { PushService } from '../dist-electron/main/phone/push.js'
 import { GOOD_KEY, OPENAI, chatSetup, tempDir } from './helpers.mjs'
@@ -837,4 +838,124 @@ test('download names can’t escape the folder they land in', () => {
     assert.equal(clean.includes('/'), false, clean)
     assert.equal(clean.includes('\\'), false, clean)
   }
+})
+
+// --- Native desktop control --------------------------------------------------
+
+const fakeDesktop = () => {
+  const calls = []
+  const snap = 'Window: “Blender” — 2 controls.\n[0] Button “New”\n[1] Edit “Name”'
+  return {
+    calls,
+    launch: async (app) => (calls.push(['launch', app]), `Opened “${app}”.\n\n${snap}`),
+    snapshot: async (target) => (calls.push(['snapshot', target]), snap),
+    click: async (target) => (calls.push(['click', target]), `Clicked [${target}].\n\n${snap}`),
+    type: async (target, text, submit) => (calls.push(['type', target, text, submit]), `Typed into [${target}].\n\n${snap}`),
+    hotkey: async (keys) => (calls.push(['hotkey', keys]), `Pressed ${keys}.`),
+    clickXY: async (x, y) => (calls.push(['clickXY', x, y]), `Clicked at (${x}, ${y}).`),
+    scroll: async (dir, amount) => (calls.push(['scroll', dir, amount]), `Scrolled ${dir}.`),
+  }
+}
+
+test('hotkey strings become the right virtual keys, and nonsense is refused', () => {
+  assert.deepEqual(parseHotkey('ctrl+s'), [0x11, 0x53])
+  assert.deepEqual(parseHotkey('alt+tab'), [0x12, 0x09])
+  assert.deepEqual(parseHotkey('Enter'), [0x0d])
+  assert.deepEqual(parseHotkey('ctrl+shift+t'), [0x11, 0x10, 0x54])
+  assert.deepEqual(parseHotkey('f5'), [0x74])
+  assert.throws(() => parseHotkey('hyperloop+x'), /don’t know the key “hyperloop”/)
+  assert.throws(() => parseHotkey(''), /No keys were given/)
+})
+
+test('the driver remembers snapshot numbers and refuses stale ones', async () => {
+  const scripts = []
+  const fakeRunner = async (script) => {
+    scripts.push(script)
+    if (script.includes('Start-Process')) return '{"ok":true}'
+    if (script.includes('BoundingRectangle') && script.includes('found')) {
+      return JSON.stringify({
+        title: 'Notepad',
+        handle: 42,
+        elements: [
+          { name: 'Save', type: 'Button', aid: 'save', rid: '1,2', x: 0, y: 0, w: 10, h: 10 },
+          { name: '', type: 'Edit', aid: 'doc', rid: '3,4', x: 0, y: 20, w: 100, h: 10 },
+        ],
+      })
+    }
+    return '{"ok":true,"how":"invoked"}'
+  }
+  const driver = new ElectronDesktopDriver(fakeRunner)
+  const view = await driver.snapshot()
+  assert.match(view, /Window: “Notepad”/)
+  assert.match(view, /\[0\] Button “Save”/)
+  assert.match(view, /\[1\] Edit/)
+  const clicked = await driver.click('0')
+  assert.match(clicked, /Clicked \[0\]/)
+  assert.match(clicked, /Window: “Notepad”/)
+  await assert.rejects(() => driver.click('9'), /no control \[9\]/)
+  await assert.rejects(() => driver.clickXY(1200, 5), /outside the screen/)
+  // The click re-found the control by its runtime id, not by a fresh guess.
+  assert.ok(scripts.some((script) => script.includes("'1,2'")))
+})
+
+test('desktop tools act only after approval, and results come back to the model', async (t) => {
+  const desktop = fakeDesktop()
+  const { chat, store, provider, finished } = await chatSetup(t, { desktop })
+  await connect(chat)
+  provider.scripts = [
+    { toolCalls: [{ name: 'desktop_launch', arguments: JSON.stringify({ app: 'blender' }) }] },
+    { toolCalls: [{ name: 'desktop_click', arguments: JSON.stringify({ target: '0' }) }] },
+    { toolCalls: [{ name: 'desktop_hotkey', arguments: JSON.stringify({ keys: 'ctrl+s' }) }] },
+    { chunks: ['Saved your scene.'] },
+  ]
+
+  const id = await chat.send({
+    text: 'Open Blender, click New, then save',
+    model: OPENAI,
+    mode: 'standard',
+    workspace: project(),
+  })
+  const launch = await stepAt(store, id, 'waiting', 'desktop_launch')
+  assert.equal(launch.needsApproval, true)
+  assert.equal(desktop.calls.length, 0) // nothing opened while waiting for the user
+  await chat.approveStep(id, launch.id, true)
+
+  const click = await stepAt(store, id, 'waiting', 'desktop_click')
+  await chat.approveStep(id, click.id, true)
+
+  const save = await stepAt(store, id, 'waiting', 'desktop_hotkey')
+  await chat.approveStep(id, save.id, true)
+
+  const conversation = await finished(id)
+  assert.deepEqual(desktop.calls, [
+    ['launch', 'blender'],
+    ['click', '0'],
+    ['hotkey', 'ctrl+s'],
+  ])
+  const result = conversation.messages.at(-1).steps.find((entry) => entry.name === 'desktop_click').result
+  assert.match(result, /Clicked \[0\]/)
+  assert.equal(conversation.messages.at(-1).content, 'Saved your scene.')
+})
+
+test('plan mode refuses desktop control, like it refuses writes', async (t) => {
+  const desktop = fakeDesktop()
+  const { chat, provider, finished } = await chatSetup(t, { desktop })
+  await connect(chat)
+  provider.scripts = [
+    { toolCalls: [{ name: 'desktop_click_xy', arguments: JSON.stringify({ x: 10, y: 10 }) }] },
+    { chunks: ['Understood — plan only.'] },
+  ]
+
+  const id = await chat.send({
+    text: 'Click somewhere',
+    model: OPENAI,
+    mode: 'standard',
+    workspace: project(),
+    plan: true,
+  })
+  const conversation = await finished(id)
+  const step = conversation.messages.at(-1).steps.find((entry) => entry.name === 'desktop_click_xy')
+  assert.equal(step.status, 'failed')
+  assert.match(step.result, /Plan mode is read-only/)
+  assert.equal(desktop.calls.length, 0)
 })

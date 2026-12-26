@@ -217,6 +217,13 @@ test('every tool offered to a model has a clear shape', () => {
     'app_screenshot',
     'create_image',
     'web_search',
+    'desktop_launch',
+    'desktop_snapshot',
+    'desktop_click',
+    'desktop_type',
+    'desktop_hotkey',
+    'desktop_click_xy',
+    'desktop_scroll',
     'browser_close',
   ])
   for (const tool of TOOLS) {
