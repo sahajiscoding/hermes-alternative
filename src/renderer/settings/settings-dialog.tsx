@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { Tabs } from 'radix-ui'
-import { Clock, MessageSquareText, RefreshCw, Server, SlidersHorizontal, Smartphone, type LucideIcon } from 'lucide-react'
+import { Activity, Clock, MessageSquareText, RefreshCw, Server, SlidersHorizontal, Smartphone, type LucideIcon } from 'lucide-react'
 import type { AppState, DesktopApi, PhoneState, ProviderId, UpdateState } from '../../shared/types'
 import { cn } from '../lib/utils'
 import { Modal } from '../ui'
@@ -10,8 +10,9 @@ import { PhonePanel } from './phone-panel'
 import { ToolsPanel } from './mcp-section'
 import { TasksPanel } from './tasks-section'
 import { UpdatesPanel } from './updates-panel'
+import { UsagePanel } from './usage-panel'
 
-export type Section = 'models' | 'general' | 'phone' | 'tools' | 'tasks' | 'updates'
+export type Section = 'models' | 'general' | 'phone' | 'tools' | 'tasks' | 'usage' | 'updates'
 
 export type DesktopState = AppState & { update: UpdateState; phone: PhoneState }
 
@@ -21,6 +22,7 @@ const SECTIONS: [Section, string, LucideIcon][] = [
   ['phone', 'Phone', Smartphone],
   ['tools', 'Tools', Server],
   ['tasks', 'Tasks', Clock],
+  ['usage', 'Usage', Activity],
   ['updates', 'Updates', RefreshCw],
 ]
 
@@ -40,10 +42,11 @@ interface Props {
 export function SettingsDialog({ desktop, app, section, onSection, connecting, onConnected, onOpenChat }: Props) {
   const panels: Record<Section, ReactNode> = {
     models: <ModelsPanel desktop={desktop} providers={app.providers} connecting={connecting} onConnected={onConnected} />,
-    general: <GeneralPanel desktop={desktop} settings={app.settings} chats={app.conversations.length} />,
+    general: <GeneralPanel desktop={desktop} settings={app.settings} chats={app.conversations.length} providers={app.providers} />,
     phone: <PhonePanel desktop={desktop} phone={app.phone} enabled={app.settings.phoneAccess} approvals={app.settings.phoneApprovals} />,
     tools: <ToolsPanel desktop={desktop} settings={app.settings} />,
     tasks: <TasksPanel desktop={desktop} settings={app.settings} providers={app.providers} onOpenChat={onOpenChat} />,
+    usage: <UsagePanel desktop={desktop} onOpenChat={onOpenChat} />,
     updates: <UpdatesPanel desktop={desktop} update={app.update} automatic={app.settings.autoCheckUpdates} />,
   }
   return (

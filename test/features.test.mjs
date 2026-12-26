@@ -12,6 +12,13 @@ import { Workspace } from '../dist-electron/main/agent/workspace.js'
 import { sanitizeDownloadName } from '../dist-electron/main/chat/download-name.js'
 import { ElectronDesktopDriver, parseHotkey } from '../dist-electron/main/chat/desktop.js'
 import { nextCronAfter, parseCron } from '../dist-electron/shared/cron.js'
+import { AuditLog } from '../dist-electron/main/chat/audit.js'
+import { parseCliArgs } from '../dist-electron/main/chat/cli.js'
+import {
+  createDaemonWorktree,
+  daemonWorktreeDiff,
+  mergeDaemonWorktree as mergeWorktreeBranch,
+} from '../dist-electron/main/chat/worktree.js'
 import { extractPdfText } from '../dist-electron/main/agent/pdf.js'
 import { semanticSearch } from '../dist-electron/main/agent/semantic.js'
 import zlib from 'node:zlib'
@@ -1327,4 +1334,333 @@ test('orchestrate without tasks plans the subtasks itself and can run them one b
   assert.match(orchStep.result, /Orchestration complete: 2 of 2/)
   assert.match(orchStep.result, /prints hello/)
   assert.equal(conversation.messages.at(-1).content, 'All explained.')
+})
+
+// --- Audit log, CLI parsing, worktrees (v1.13) -------------------------------
+
+test('the audit log records JSON lines and trims to the newest entries', () => {
+  const dir = tempDir()
+  const log = new AuditLog(dir)
+  log.record({ type: 'tool', tool: 'write_file', path: 'a.txt', status: 'done' })
+  const entry = JSON.parse(log.read().trim())
+  assert.equal(entry.tool, 'write_file')
+  assert.ok(entry.at > 0)
+
+  fs.writeFileSync(path.join(dir, 'audit.jsonl'), Array.from({ length: 2005 }, () => '{"old":true}').join('\n') + '\n')
+  const trimmed = new AuditLog(dir)
+  trimmed.record({ type: 'tool', tool: 'read_file' })
+  const lines = trimmed.read().split('\n').filter(Boolean)
+  assert.equal(lines.length, 2000)
+  assert.match(lines.at(-1), /read_file/)
+})
+
+test('CLI args parse run prompts, folders and modes', () => {
+  assert.deepEqual(parseCliArgs(['run', 'fix', 'the', 'tests', '--folder=/work', '--mode=larp']), {
+    kind: 'run',
+    prompt: 'fix the tests',
+    folder: '/work',
+    mode: 'larp',
+  })
+  assert.deepEqual(parseCliArgs(['--cli', 'hello there']), {
+    kind: 'run',
+    prompt: 'hello there',
+    folder: undefined,
+    mode: undefined,
+  })
+  assert.equal(parseCliArgs(['--version']).kind, 'version')
+  assert.equal(parseCliArgs(['run']).kind, 'help')
+  assert.equal(parseCliArgs([]), null)
+})
+
+/** A tiny git repository with one committed file. */
+function gitRepo() {
+  const root = tempDir()
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
+  git('init', '-q')
+  git('config', 'user.email', 'test@example.com')
+  git('config', 'user.name', 'Test')
+  fs.writeFileSync(path.join(root, 'main.py'), 'print("hello")\n')
+  git('add', '.')
+  git('commit', '-qm', 'init')
+  return root
+}
+
+test('a daemon worktree forks, shows its diff, and merges back', async () => {
+  const root = gitRepo()
+  const info = await createDaemonWorktree(root, 'abcdef123456')
+  assert.equal(info.branch, 'hermes/daemon-abcdef12')
+  assert.equal(fs.readFileSync(path.join(info.path, 'main.py'), 'utf8'), 'print("hello")\n')
+
+  fs.writeFileSync(path.join(info.path, 'new.txt'), 'from the daemon\n')
+  const diff = await daemonWorktreeDiff(info)
+  assert.match(diff, /new\.txt/)
+  assert.match(diff, /from the daemon/)
+
+  await mergeWorktreeBranch(info)
+  assert.equal(fs.readFileSync(path.join(root, 'new.txt'), 'utf8'), 'from the daemon\n')
+  assert.equal(fs.existsSync(info.path), false)
+  assert.equal(fs.readFileSync(path.join(root, 'main.py'), 'utf8'), 'print("hello")\n')
+})
+
+// --- Checkpoints, edited approvals, usage, fallback, budget (v1.13) ----------
+
+test('undoTurn puts back every file a reply changed, newest first', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const root = project()
+  provider.scripts = [
+    {
+      toolCalls: [
+        { name: 'write_file', arguments: JSON.stringify({ path: 'out.txt', content: 'fresh\n' }) },
+        { name: 'edit_file', arguments: JSON.stringify({ path: 'main.py', find: 'hello', replace: 'bye' }) },
+      ],
+    },
+    { chunks: ['Both changes made.'] },
+  ]
+
+  const id = await chat.send({ text: 'Make changes', model: OPENAI, mode: 'standard', workspace: root })
+  const first = await stepAt(store, id, 'waiting', 'write_file')
+  await chat.approveStep(id, first.id, true)
+  const second = await stepAt(store, id, 'waiting', 'edit_file')
+  await chat.approveStep(id, second.id, true)
+  const conversation = await finished(id)
+
+  assert.equal(fs.readFileSync(path.join(root, 'out.txt'), 'utf8'), 'fresh\n')
+  assert.match(fs.readFileSync(path.join(root, 'main.py'), 'utf8'), /bye/)
+
+  await chat.undoTurn(id, conversation.messages.at(-1).id)
+  assert.equal(fs.existsSync(path.join(root, 'out.txt')), false)
+  assert.equal(fs.readFileSync(path.join(root, 'main.py'), 'utf8'), 'print("hello")\n')
+})
+
+test('an edited approval writes the user-chosen content, not the proposed change', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const root = project()
+  provider.scripts = [
+    {
+      toolCalls: [
+        { name: 'write_file', arguments: JSON.stringify({ path: 'out.txt', content: 'model version\n' }) },
+      ],
+    },
+    { chunks: ['Wrote it.'] },
+  ]
+
+  const id = await chat.send({ text: 'Write a file', model: OPENAI, mode: 'standard', workspace: root })
+  const step = await stepAt(store, id, 'waiting', 'write_file')
+  await chat.approveStep(id, step.id, true, 'user-chosen lines\n')
+  await finished(id)
+
+  assert.equal(fs.readFileSync(path.join(root, 'out.txt'), 'utf8'), 'user-chosen lines\n')
+})
+
+test('usage stats total tokens and priced cost per model and day', async (t) => {
+  const { chat, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  provider.script = { chunks: ['Done'], usage: { input: 1000, output: 500 } }
+
+  const id = await chat.send({ text: 'Hi', model: { provider: 'openai', id: 'gpt-4o' }, mode: 'standard' })
+  await finished(id)
+
+  const stats = await chat.getUsageStats()
+  assert.equal(stats.replies, 1)
+  assert.equal(stats.totalInputTokens, 1000)
+  assert.equal(stats.totalOutputTokens, 500)
+  assert.equal(stats.unpricedReplies, 0)
+  assert.ok(Math.abs(stats.totalCostUsd - (1000 * 2.5 + 500 * 10) / 1_000_000) < 1e-9)
+  assert.equal(stats.byModel[0].modelId, 'gpt-4o')
+  assert.equal(stats.byDay.length, 30)
+  assert.equal(stats.byDay.at(-1).replies, 1)
+  assert.equal(stats.topConversations[0].id, id)
+})
+
+test('a fallback model takes over when the chosen one cannot start', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  store.saveSettings({ fallbackModels: [{ provider: 'openai', id: 'gpt-4o' }] })
+  provider.scripts = [{ status: 500 }, { chunks: ['recovered on the fallback'] }]
+
+  const id = await chat.send({ text: 'Hi', model: OPENAI, mode: 'standard' })
+  const conversation = await finished(id)
+
+  const last = conversation.messages.at(-1)
+  assert.equal(last.content, 'recovered on the fallback')
+  assert.equal(last.model.id, 'gpt-4o')
+  const fallbackRequest = provider.requests.find((request) => request.body?.model === 'gpt-4o')
+  assert.ok(fallbackRequest)
+})
+
+test('a daemon hitting its budget cap stops with a note and starts no round', async (t) => {
+  const { chat, store, provider } = await chatSetup(t)
+  await connect(chat)
+  store.saveSettings({ daemonBudgetUsd: 0.01 })
+  provider.scripts = [
+    { chunks: ['Working'], usage: { input: 200_000, output: 1000 } },
+    { chunks: ['Should never be asked'] },
+  ]
+
+  const id = await chat.send({
+    text: 'Start',
+    model: { provider: 'openai', id: 'gpt-4o' },
+    mode: 'standard',
+  })
+  await chat.setDaemon(id, 'Expensive goal')
+  await waitUntil(
+    () => store.get(id)?.daemon?.active === false && store.get(id)?.messages.some((m) => m.content.includes('budget cap')),
+    'daemon budget stop',
+  )
+
+  const conversation = store.get(id)
+  assert.ok((conversation.daemon.spentUsd ?? 0) >= 0.01)
+  assert.equal(conversation.messages.some((m) => m.content.includes('[Daemon round')), false)
+})
+
+test('a daemon can work in a git worktree and merge it back afterwards', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const root = gitRepo()
+  provider.script = { chunks: ['On it.'] }
+
+  const id = await chat.send({ text: 'Start', model: OPENAI, mode: 'standard', workspace: root })
+  await finished(id)
+  await chat.setDaemon(id, 'Add a file', true)
+  await chat.setDaemon(id, null)
+  await waitUntil(() => store.get(id)?.busy === false, 'chat to settle')
+
+  const working = store.get(id)
+  const wtPath = working.daemon.worktree.path
+  assert.notEqual(wtPath, root)
+  assert.equal(working.workspace, wtPath)
+  assert.equal(fs.existsSync(path.join(wtPath, 'main.py')), true)
+
+  fs.writeFileSync(path.join(wtPath, 'added.txt'), 'daemon work\n')
+  const diff = await chat.daemonWorktreeDiff(id)
+  assert.match(diff, /added\.txt/)
+
+  await chat.mergeDaemonWorktree(id)
+  assert.equal(fs.readFileSync(path.join(root, 'added.txt'), 'utf8'), 'daemon work\n')
+  assert.equal(store.get(id).workspace, root)
+  assert.equal(store.get(id).daemon.worktree, undefined)
+  assert.equal(fs.existsSync(wtPath), false)
+})
+
+// --- Triggers, brief, backup (v1.13) ------------------------------------------
+
+test('a task fires from its webhook token, and only with the right token', async () => {
+  let sent = 0
+  const task = {
+    id: 'hook-task',
+    prompt: 'From the webhook',
+    everyMinutes: 999_999,
+    folder: null,
+    model: OPENAI,
+    mode: 'standard',
+    enabled: true,
+    createdAt: 0,
+    nextRunAt: Date.now() + 1e9,
+    webhookToken: 'sekrit123',
+  }
+  const runner = new TaskRunner({
+    tasks: () => [task],
+    save: () => {},
+    send: async () => {
+      sent++
+      return 'conv-1'
+    },
+    busy: () => false,
+  })
+  runner.start(60_000)
+  try {
+    await waitUntil(() => runner.webhookPort !== null, 'webhook to listen')
+    const url = `http://127.0.0.1:${runner.webhookPort}`
+    const wrong = await fetch(`${url}/triggers/nope`, { method: 'POST' })
+    assert.equal(wrong.status, 404)
+    assert.equal(sent, 0)
+    const right = await fetch(`${url}/triggers/sekrit123`, { method: 'POST' })
+    assert.equal(right.status, 202)
+    assert.equal(sent, 1)
+  } finally {
+    runner.stop()
+  }
+})
+
+test('a task fires when its watched folder changes', async () => {
+  let sent = 0
+  const root = tempDir()
+  const task = {
+    id: 'watch-task',
+    prompt: 'Something changed',
+    everyMinutes: 999_999,
+    folder: null,
+    model: OPENAI,
+    mode: 'standard',
+    enabled: true,
+    createdAt: 0,
+    nextRunAt: Date.now() + 1e9,
+    watchPath: root,
+  }
+  const runner = new TaskRunner({
+    tasks: () => [task],
+    save: () => {},
+    send: async () => {
+      sent++
+      return 'conv-1'
+    },
+    busy: () => false,
+  })
+  runner.start(60_000)
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    fs.writeFileSync(path.join(root, 'new.txt'), 'changed\n')
+    await waitUntil(() => sent >= 1, 'watch trigger to fire')
+  } finally {
+    runner.stop()
+  }
+})
+
+test('the morning brief gathers task runs and daemons into one chat', async (t) => {
+  const { chat, store } = await chatSetup(t)
+  store.saveSettings({
+    taskRuns: [
+      { taskId: 't1', prompt: 'Nightly cleanup', at: Date.now() - 3600_000, conversationId: null },
+      { taskId: 't2', prompt: 'Old run', at: Date.now() - 72 * 3600_000, conversationId: null },
+    ],
+  })
+  store.add({
+    id: 'daemon-chat',
+    title: 'Cleanup chat',
+    pinned: false,
+    createdAt: Date.now() - 7200_000,
+    updatedAt: Date.now() - 1800_000,
+    mode: 'standard',
+    messages: [],
+    busy: false,
+    daemon: { goal: 'Tidy the downloads folder', rounds: 3, maxRounds: 20, active: false },
+  })
+
+  const id = await chat.createMorningBrief()
+  const brief = store.get(id)
+  const text = brief.messages.at(-1).content
+  assert.match(brief.title, /Morning brief/)
+  assert.match(text, /Nightly cleanup/)
+  assert.doesNotMatch(text, /Old run/)
+  assert.match(text, /Tidy the downloads folder/)
+})
+
+test('a profile export carries chats and settings but never API keys, and imports back', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  provider.script = { chunks: ['Kept forever'] }
+  const id = await chat.send({ text: 'Remember this', model: OPENAI, mode: 'standard' })
+  await finished(id)
+
+  const exported = await chat.exportProfile()
+  assert.equal(exported.includes(GOOD_KEY), false)
+  assert.match(exported, /Kept forever/)
+
+  await chat.deleteAllConversations()
+  assert.equal(store.get(id), undefined)
+  const count = await chat.importProfile(exported)
+  assert.equal(count, 1)
+  assert.equal(store.get(id)?.messages.at(-1).content, 'Kept forever')
 })

@@ -75,6 +75,8 @@ export interface ToolStep {
   created?: boolean
   /** Set once the user has put the file back the way it was. */
   undone?: boolean
+  /** True when the user edited the proposed change (per-hunk approval) before it ran. */
+  edited?: boolean
   /** True when this step ran without asking, because auto-approve is on. */
   auto?: boolean
   /** A browser screenshot this step captured, as a data URL. Sent back to the model as an image. */
@@ -121,6 +123,10 @@ export interface ScheduledTask {
   /** Epoch ms of the next run. */
   nextRunAt: number
   lastRunAt?: number
+  /** Folder whose changes fire this task (debounced). */
+  watchPath?: string
+  /** Secret that lets a local webhook (POST /triggers/<token>) fire this task. */
+  webhookToken?: string
 }
 
 /** One scheduled-task firing, kept so the user can see what ran and open it. */
@@ -166,13 +172,57 @@ export interface SkillInfo {
   path: string
 }
 
+export interface UsageModelRow {
+  modelId: string
+  provider: string
+  replies: number
+  inputTokens: number
+  outputTokens: number
+  /** Undefined when the model has no known price. */
+  costUsd?: number
+}
+
+export interface UsageDayRow {
+  /** YYYY-MM-DD, local time. */
+  day: string
+  replies: number
+  costUsd: number
+}
+
+export interface UsageStats {
+  totalCostUsd: number
+  /** Replies whose model has no price, so their cost is missing from the total. */
+  unpricedReplies: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  replies: number
+  byModel: UsageModelRow[]
+  /** Last 30 days, oldest first, including quiet days. */
+  byDay: UsageDayRow[]
+  topConversations: { id: string; title: string; costUsd: number; replies: number }[]
+}
+
 /** A background daemon agent working this conversation toward a goal, round by round. */
+export interface DaemonWorktree {
+  /** The folder the chat started in (where merges land). */
+  root: string
+  /** The git worktree the daemon works in. */
+  path: string
+  branch: string
+  /** Commit the branch forked from. */
+  base: string
+}
+
 export interface DaemonState {
   goal: string
   /** Continuation rounds started so far. */
   rounds: number
   maxRounds: number
   active: boolean
+  /** Estimated USD spent on daemon rounds so far (drives the budget cap). */
+  spentUsd?: number
+  /** Set while this daemon works in an isolated git worktree. */
+  worktree?: DaemonWorktree
 }
 
 export interface ConversationSummary {
@@ -243,6 +293,16 @@ export interface Settings {
   autoRoute?: boolean
   /** Closing the window hides Hermes to the tray; tasks, phone access and daemon agents keep running. */
   backgroundMode?: boolean
+  /** Ordered fallback models: when a reply cannot even start on the chosen model, the next in line takes over. */
+  fallbackModels?: ModelRef[]
+  /** Stop a daemon once its estimated spend reaches this many USD. Unset means no cap. */
+  daemonBudgetUsd?: number
+  /** Saved daemon goals, offered as one-tap templates in the daemon prompt. */
+  daemonGoals?: string[]
+  /** Default for the daemon prompt's “work in a git worktree” checkbox. */
+  daemonWorktree?: boolean
+  /** Global hotkey that summons the quick-prompt window. Electron accelerator syntax. */
+  quickHotkey?: string
   /** Tool servers (MCP) the user configured. Their tools join folder chats by name. */
   mcpServers?: McpServerConfig[]
   /** Which web search service `web_search` uses, when a key has been saved for it. */
@@ -337,13 +397,13 @@ export interface ChatApi {
   setPinned(id: string, pinned: boolean): Promise<void>
   deleteConversation(id: string): Promise<void>
   /** Lets a change or command that is waiting go ahead, or refuses it. Phones only when the user allows it. */
-  approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void>
+  approveStep(conversationId: string, stepId: string, approve: boolean, content?: string): Promise<void>
   /** Turns plan (read-only) mode on or off for a chat. */
   setPlan(conversationId: string, plan: boolean): Promise<void>
   /** Copies a chat up to and including one message, and opens the copy. Resolves with its id. */
   forkConversation(conversationId: string, messageId: string): Promise<string>
   /** Starts (or stops, with null) the background daemon agent on a chat. */
-  setDaemon(conversationId: string, goal: string | null): Promise<void>
+  setDaemon(conversationId: string, goal: string | null, useWorktree?: boolean): Promise<void>
   setConversationTags(conversationId: string, tags: string[]): Promise<void>
 }
 
@@ -364,9 +424,27 @@ export interface DesktopApi {
   /** Gives a chat a folder to work in, or takes it away. A null id sets it for new chats. */
   setWorkspace(conversationId: string | null, path: string | null): Promise<void>
   /** Lets a change the model asked for go ahead, or refuses it. */
-  approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void>
+  approveStep(conversationId: string, stepId: string, approve: boolean, content?: string): Promise<void>
   /** Puts a file back the way it was before a step changed it. */
   undoStep(conversationId: string, stepId: string): Promise<void>
+  /** Puts back every file this reply changed, newest first. */
+  undoTurn(conversationId: string, messageId: string): Promise<void>
+  /** Lifetime token usage and estimated spend, for the Usage dashboard. */
+  getUsageStats(): Promise<UsageStats>
+  /** Opens a fresh chat holding an overnight digest (task runs, daemons, spend). */
+  createMorningBrief(): Promise<string>
+  /** The whole profile (chats + settings, never API keys) as one JSON document. */
+  exportProfile(): Promise<string>
+  /** Replaces all chats and settings from an exportProfile document. Resolves with the chat count. */
+  importProfile(json: string): Promise<number>
+  /** The audit log (tool calls, approvals, daemon events) as text. */
+  getAuditLog(): Promise<string>
+  /** What the daemon changed in its worktree, against where it forked. */
+  daemonWorktreeDiff(conversationId: string): Promise<string>
+  /** Merges the daemon's worktree branch into the original folder, then cleans up. */
+  mergeDaemonWorktree(conversationId: string): Promise<void>
+  /** Throws the daemon's worktree changes away and cleans up. */
+  discardDaemonWorktree(conversationId: string): Promise<void>
   /**
    * Saves files out of a plain reply into a folder the user just picked —
    * the no-folder path: the chat builds, then asks where it belongs.
@@ -443,6 +521,15 @@ export const DESKTOP_METHODS = [
   'exportAllChats',
   'importChats',
   'setWebSearchKey',
+  'undoTurn',
+  'getUsageStats',
+  'createMorningBrief',
+  'exportProfile',
+  'importProfile',
+  'getAuditLog',
+  'daemonWorktreeDiff',
+  'mergeDaemonWorktree',
+  'discardDaemonWorktree',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

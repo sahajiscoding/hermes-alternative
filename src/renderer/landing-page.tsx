@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import icon from './assets/icon.svg'
 import dark from './assets/app-dark.png'
 import light from './assets/app-light.png'
+import usageShot from './assets/usage.png'
 
 const REPO = 'sahajiscoding/hermes-alternative'
 const REPO_URL = `https://github.com/${REPO}`
@@ -41,8 +42,12 @@ const FACTS = [
   ['Or nothing leaves your PC', 'Connect Ollama and the model runs on your own machine, offline if you like.'],
   ['Chats stay with you', 'Conversations are saved on your PC and keys are encrypted by Windows. There is no account and no telemetry.'],
   ['Four ways to answer', 'Standard replies, design rules against generic pages, a six-angle review, or a mode that tries to break your work.'],
-  ['It can work on your code', 'Give a chat a folder and the model reads it, proposes changes you approve one at a time, and runs commands — builds, tests, installs. Every change can be undone. No folder picked? It builds first and asks where to save it.'],
+  ['It can work on your code', 'Give a chat a folder and the model reads it, proposes changes you approve one at a time, and runs commands — builds, tests, installs. Every change can be undone — one file, or a whole reply at once — and when a change has several parts, untick the hunks you decline so only the rest is applied. No folder picked? It builds first and asks where to save it.'],
   ['It learns your folders', 'Lessons and reusable skills are saved inside the folder, so the next chat starts out knowing what the last one figured out.'],
+  ['It keeps working while you don’t', 'Daemon agents take a goal and keep going in the background, round by round, until the work is done. Let them work in an isolated git worktree and merge when you are happy, cap what they may spend, and close the window — Hermes can hide to the tray and carry on without you.'],
+  ['Big jobs fan out', 'The orchestrator splits a broad goal into subtasks, sends read-only helpers to explore them in parallel, and weaves their reports into one answer. One approval covers the whole run.'],
+  ['A safety net for flaky providers', 'Fallback models take over a reply when the chosen provider is down or rate-limited, and the Usage dashboard shows what everything cost — per model, per day, per chat.'],
+  ['It can run itself', 'Scheduled tasks fire on a cron, when a folder changes, or from a webhook your other tools can call — and a morning brief gathers the night’s runs into one chat. Summon a quick prompt from anywhere in Windows with a global hotkey, or jump around the app with Ctrl+K.'],
   ['Pick it up on your phone', 'Scan a code on the same Wi-Fi and carry on from the sofa — including answering the agent’s permission prompts, if you allow it. Off until you turn it on.'],
   ['Updates itself', 'The installed app checks for new versions and installs them when you say so.'],
 ]
@@ -92,9 +97,9 @@ export default function LandingPage() {
           <source srcSet={dark} media="(prefers-color-scheme: dark)" />
           <img
             src={light}
-            alt="A chat in Hermes: a question about a search box, answered with a code example"
-            width={2480}
-            height={1560}
+            alt="A chat in Hermes: a daemon agent fixing a test suite, with an orchestrated investigation and a background round counter"
+            width={2800}
+            height={1760}
             className="mt-12 h-auto w-full rounded-xl border border-line shadow-2xl shadow-black/15"
           />
         </picture>
@@ -108,6 +113,21 @@ export default function LandingPage() {
               </div>
             ))}
           </dl>
+        </section>
+
+        <section className="mt-16">
+          <h2 className="text-xl font-semibold">Know what everything costs</h2>
+          <p className="mt-2 max-w-2xl leading-relaxed text-muted">
+            Every reply carries the token counts your provider reported; Hermes turns them into estimated spend — by
+            model, by day and by chat — so a daemon left running all night never surprises you.
+          </p>
+          <img
+            src={usageShot}
+            alt="Hermes Usage dashboard: total estimated spend, a 30-day chart, spend by model, and costliest chats"
+            width={2800}
+            height={1760}
+            className="mt-6 h-auto w-full rounded-xl border border-line shadow-2xl shadow-black/10"
+          />
         </section>
 
         <section className="mt-14 max-w-2xl">

@@ -20,6 +20,7 @@ import type {
   ToolStep,
   SkillInfo,
   Settings,
+  UsageStats,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
 import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
@@ -29,7 +30,14 @@ import type { BrowserDriver, ScreenDriver } from './browser.js'
 import type { DesktopDriver } from './desktop.js'
 import { McpClient, McpManager } from './mcp.js'
 import type { Embedder } from '../agent/semantic.js'
-import { priceFor } from '../../shared/pricing.js'
+import { estimateCost, formatCost, priceFor } from '../../shared/pricing.js'
+import { AuditLog } from './audit.js'
+import {
+  createDaemonWorktree,
+  daemonWorktreeDiff as worktreeDiff,
+  mergeDaemonWorktree as mergeWorktree,
+  removeDaemonWorktree,
+} from './worktree.js'
 import {
   ChatError,
   PROVIDERS,
@@ -66,11 +74,18 @@ interface ProviderCache {
   error?: string
 }
 
+/** What the user decided for a waiting step; `content` carries a per-hunk-edited file body. */
+interface ApprovalDecision {
+  approved: boolean
+  /** When set, write exactly this content instead of the model's proposed change. */
+  content?: string
+}
+
 export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversations'> {
   private readonly running = new Map<string, AbortController>()
   private readonly cache = new Map<ProviderId, ProviderCache>()
   /** Changes waiting for the user to say yes or no, by step id. */
-  private readonly approvals = new Map<string, (allowed: boolean) => void>()
+  private readonly approvals = new Map<string, (decision: ApprovalDecision) => void>()
   /** Set by the app shell: ping the user when a step starts waiting, and when a reply lands. */
   onNeedsYou?: (kind: 'approval' | 'finished', conversation: Conversation) => void
 
@@ -85,6 +100,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     private readonly screen: ScreenDriver | null = null,
     /** Controls the user's own apps natively for desktop_* tools. Same absent-in-tests rule. */
     private readonly desktop: DesktopDriver | null = null,
+    /** Append-only record of tool calls and daemon events. Absent in tests that don't read it. */
+    private readonly audit: AuditLog | null = null,
   ) {}
 
   /** Configured MCP tool servers, started lazily on the first reply that can use them. */
@@ -305,19 +322,33 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
    * auto-approve. Stopping is graceful: the current reply finishes, then
    * no new round starts.
    */
-  async setDaemon(id: string, goal: string | null, surface: Surface = 'desktop'): Promise<void> {
+  async setDaemon(
+    id: string,
+    goal: string | null,
+    useWorktree = false,
+    surface: Surface = 'desktop',
+  ): Promise<void> {
     const conversation = this.store.get(id)
     if (!conversation) throw new ChatError('That chat could not be found.')
     if (!goal) {
       if (conversation.daemon?.active) {
         conversation.daemon = { ...conversation.daemon, active: false }
+        this.audit?.record({ type: 'daemon_stop', conversationId: id, detail: conversation.daemon.goal })
         this.changed(conversation)
       }
       return
     }
     const trimmed = goal.trim()
     if (!trimmed) throw new ChatError('Daemon mode needs a goal — write what Hermes should keep working on.')
-    conversation.daemon = { goal: trimmed, rounds: 0, maxRounds: 20, active: true }
+    let worktree = conversation.daemon?.worktree
+    if (useWorktree && conversation.workspace && !worktree) {
+      // Isolated checkout on its own branch: the real folder is untouched until the user merges.
+      worktree = await createDaemonWorktree(conversation.workspace, conversation.id)
+      conversation.workspace = worktree.path
+      this.audit?.record({ type: 'worktree_create', conversationId: id, detail: worktree.branch })
+    }
+    conversation.daemon = { goal: trimmed, rounds: 0, maxRounds: 20, active: true, worktree }
+    this.audit?.record({ type: 'daemon_start', conversationId: id, detail: trimmed })
     this.changed(conversation)
     // Idle chats start now; busy ones are picked up when the reply lands.
     if (!conversation.busy) {
@@ -335,7 +366,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     conversation.messages.push(
       message(
         'user',
-        `[Daemon round ${daemon.rounds} of ${daemon.maxRounds}] Goal: ${daemon.goal}\n\nKeep working toward this goal on your own, using your tools. Keep the todo list current. When the goal is completely finished, say so plainly and end your reply with the line ${DAEMON_DONE}. If you are blocked and need the user, say exactly what you need and also end with ${DAEMON_DONE}.`,
+        `[Daemon round ${daemon.rounds} of ${daemon.maxRounds}] Goal: ${daemon.goal}\n\nKeep working toward this goal on your own, using your tools. Keep the todo list current. When the goal is completely finished, say so plainly and end your reply with the line ${DAEMON_DONE}. If you are blocked and need the user, say exactly what you need and also end with ${DAEMON_DONE}.${daemon.worktree ? ` You are working in an isolated git worktree (${daemon.worktree.path}) on branch ${daemon.worktree.branch}; the user will review and merge it, so commit whenever it helps you keep track.` : ''}`,
       ),
     )
     this.changed(conversation)
@@ -561,13 +592,18 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   }
 
   /** Lets a change the model asked for go ahead, or refuses it. */
-  async approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void> {
+  async approveStep(
+    conversationId: string,
+    stepId: string,
+    approve: boolean,
+    content?: string,
+  ): Promise<void> {
     const conversation = this.require(conversationId)
     const step = findStep(conversation, stepId)
     if (!step) throw new ChatError('That step is no longer part of this chat.')
     const answer = this.approvals.get(stepId)
     if (!answer) throw new ChatError('That change isn’t waiting for an answer any more.')
-    answer(approve)
+    answer({ approved: approve, content: approve ? content : undefined })
   }
 
   /** Paths inside a folder, for @-mentions. Refuses folders that can't be opened. */
@@ -731,6 +767,234 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     step.undone = true
     // The model has to be told, or it will carry on believing its change is there.
     step.result = `${step.result ?? ''}\nThe user put ${step.path} back the way it was.`.trim()
+    this.audit?.record({ type: 'undo_step', conversationId: conversation.id, tool: step.name, path: step.path })
+    this.changed(conversation)
+  }
+
+  /**
+   * Puts back every file one reply changed — the turn checkpoint. Steps are
+   * undone newest-first so a file edited twice lands back where it started.
+   */
+  async undoTurn(conversationId: string, messageId: string): Promise<void> {
+    const conversation = this.idle(conversationId)
+    const target = conversation.messages.find((entry) => entry.id === messageId)
+    if (!target) throw new ChatError('That reply is no longer part of this chat.')
+    const workspace = this.workspaceFor(conversation, 'desktop')
+    if (!workspace) throw new ChatError('This chat has no folder any more.')
+    let undone = 0
+    for (const step of [...(target.steps ?? [])].reverse()) {
+      if (!step.path || step.status !== 'done' || step.undone) continue
+      if (step.before === undefined && !step.created) continue
+      workspace.undo(step.path, step.created ? null : (step.before ?? ''))
+      step.undone = true
+      step.result = `${step.result ?? ''}\nThe user put ${step.path} back the way it was.`.trim()
+      undone++
+    }
+    if (!undone) throw new ChatError('That reply didn’t change any files (or they were already undone).')
+    this.audit?.record({ type: 'undo_turn', conversationId: conversation.id, detail: `${undone} file(s)` })
+    this.changed(conversation)
+  }
+
+  /** Lifetime usage and estimated spend across every chat, for the Usage dashboard. */
+  async getUsageStats(): Promise<UsageStats> {
+    const overrides = this.store.settings.modelPricing
+    const dayKey = (at: number) => {
+      const date = new Date(at)
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    }
+    const byDay = new Map<string, { replies: number; costUsd: number }>()
+    for (let i = 29; i >= 0; i--) byDay.set(dayKey(Date.now() - i * 86_400_000), { replies: 0, costUsd: 0 })
+    const byModel = new Map<string, UsageStats['byModel'][number]>()
+    const perChat = new Map<string, { title: string; costUsd: number; replies: number }>()
+    let totalCostUsd = 0
+    let unpricedReplies = 0
+    let totalInputTokens = 0
+    let totalOutputTokens = 0
+    let replies = 0
+    for (const id of this.store.ids()) {
+      const conversation = this.store.get(id)
+      if (!conversation) continue
+      for (const entry of conversation.messages) {
+        if (entry.role !== 'assistant' || !entry.usage || !entry.model) continue
+        replies++
+        totalInputTokens += entry.usage.inputTokens ?? 0
+        totalOutputTokens += entry.usage.outputTokens ?? 0
+        const cost = estimateCost(entry.model, entry.usage, overrides)
+        if (cost === undefined) unpricedReplies++
+        else totalCostUsd += cost
+        const key = `${entry.model.provider}:${entry.model.id}`
+        const row = byModel.get(key) ?? {
+          modelId: entry.model.id,
+          provider: entry.model.provider,
+          replies: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: undefined,
+        }
+        row.replies++
+        row.inputTokens += entry.usage.inputTokens ?? 0
+        row.outputTokens += entry.usage.outputTokens ?? 0
+        if (cost !== undefined) row.costUsd = (row.costUsd ?? 0) + cost
+        byModel.set(key, row)
+        const day = dayKey(entry.createdAt)
+        const bucket = byDay.get(day)
+        if (bucket) {
+          bucket.replies++
+          bucket.costUsd += cost ?? 0
+        }
+        const chatRow = perChat.get(id) ?? { title: conversation.title, costUsd: 0, replies: 0 }
+        chatRow.replies++
+        chatRow.costUsd += cost ?? 0
+        perChat.set(id, chatRow)
+      }
+    }
+    return {
+      totalCostUsd,
+      unpricedReplies,
+      totalInputTokens,
+      totalOutputTokens,
+      replies,
+      byModel: [...byModel.values()].sort((a, b) => (b.costUsd ?? 0) - (a.costUsd ?? 0)),
+      byDay: [...byDay.entries()].map(([day, row]) => ({ day, ...row })),
+      topConversations: [...perChat.entries()]
+        .map(([id, row]) => ({ id, ...row }))
+        .sort((a, b) => b.costUsd - a.costUsd)
+        .slice(0, 8),
+    }
+  }
+
+  /** Collects the last 24 hours (task runs, daemons, spend) into a fresh chat. */
+  async createMorningBrief(): Promise<string> {
+    const since = Date.now() - 24 * 60 * 60_000
+    const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const runs = (this.store.settings.taskRuns ?? []).filter((run) => run.at >= since)
+    const lines: string[] = ['# Morning brief', '']
+    lines.push(`## Scheduled tasks (${runs.length} run${runs.length === 1 ? '' : 's'})`, '')
+    if (!runs.length) lines.push('_Nothing ran in the last 24 hours._', '')
+    for (const run of runs) {
+      lines.push(`- ${time(run.at)} — “${run.prompt.slice(0, 80)}”${run.error ? ` — failed: ${run.error}` : ''}`)
+    }
+    if (runs.length) lines.push('')
+
+    const daemons: string[] = []
+    let spend = 0
+    for (const id of this.store.ids()) {
+      const conversation = this.store.get(id)
+      if (!conversation) continue
+      for (const entry of conversation.messages) {
+        if (entry.role === 'assistant' && entry.createdAt >= since && entry.model && entry.usage) {
+          spend += estimateCost(entry.model, entry.usage, this.store.settings.modelPricing) ?? 0
+        }
+      }
+      const daemon = conversation.daemon
+      if (daemon && conversation.updatedAt >= since && (daemon.active || daemon.rounds > 0)) {
+        daemons.push(
+          `- “${conversation.title}” — ${daemon.active ? `still running (round ${daemon.rounds})` : `finished after ${daemon.rounds} round(s)`}: ${daemon.goal}`,
+        )
+      }
+    }
+    lines.push(`## Daemon agents (${daemons.length})`, '')
+    if (!daemons.length) lines.push('_No daemon worked in the last 24 hours._', '')
+    lines.push(...daemons, '')
+    lines.push('## Estimated spend (24h)', '', spend ? formatCost(spend) : 'Nothing priced was used.')
+
+    const now = Date.now()
+    const conversation: Conversation = {
+      id: crypto.randomUUID(),
+      title: `Morning brief — ${new Date(now).toLocaleDateString()}`,
+      pinned: false,
+      createdAt: now,
+      updatedAt: now,
+      mode: this.store.settings.mode,
+      messages: [message('user', 'Morning brief'), message('assistant', lines.join('\n'))],
+      busy: false,
+      workspace: null,
+      plan: false,
+      tags: ['brief'],
+    }
+    this.store.add(conversation)
+    this.store.save(conversation)
+    this.emit({ type: 'conversations', conversations: this.store.summaries() })
+    this.audit?.record({ type: 'morning_brief', conversationId: conversation.id })
+    return conversation.id
+  }
+
+  /** The entire profile — chats and settings, never API keys — as one JSON document. */
+  async exportProfile(): Promise<string> {
+    const conversations = this.store
+      .ids()
+      .map((id) => this.store.get(id))
+      .filter((entry): entry is Conversation => Boolean(entry))
+      .map(({ busy: _busy, ...rest }) => rest)
+    return JSON.stringify(
+      { app: 'hermes-alternative', version: 1, exportedAt: Date.now(), settings: this.store.settings, conversations },
+      null,
+      2,
+    )
+  }
+
+  /** Replaces every chat and setting from an export. API keys live elsewhere and are untouched. */
+  async importProfile(json: string): Promise<number> {
+    if (this.busy) throw new ChatError('Stop any running replies before importing a profile.')
+    let parsed: { app?: string; version?: number; settings?: Settings; conversations?: Conversation[] }
+    try {
+      parsed = JSON.parse(json)
+    } catch {
+      throw new ChatError('That file is not a Hermes profile export (it did not parse as JSON).')
+    }
+    if (parsed.app !== 'hermes-alternative' || !Array.isArray(parsed.conversations)) {
+      throw new ChatError('That file is not a Hermes profile export.')
+    }
+    for (const id of this.store.ids()) this.store.delete(id)
+    if (parsed.settings && typeof parsed.settings === 'object') this.store.saveSettings(parsed.settings)
+    let count = 0
+    for (const raw of parsed.conversations) {
+      if (!raw?.id || !Array.isArray(raw.messages)) continue
+      const conversation: Conversation = { ...raw, busy: false }
+      this.store.add(conversation)
+      this.store.save(conversation)
+      count++
+    }
+    this.emit({ type: 'conversations', conversations: this.store.summaries() })
+    this.emit({ type: 'settings', settings: this.store.settings })
+    this.audit?.record({ type: 'profile_import', detail: `${count} chat(s)` })
+    return count
+  }
+
+  /** The audit log as plain text (one JSON entry per line). */
+  async getAuditLog(): Promise<string> {
+    return this.audit?.read() ?? ''
+  }
+
+  /** What a daemon changed in its worktree, against the commit it forked from. */
+  async daemonWorktreeDiff(conversationId: string): Promise<string> {
+    const conversation = this.require(conversationId)
+    const worktree = conversation.daemon?.worktree
+    if (!worktree) throw new ChatError('This chat has no daemon worktree to review.')
+    return worktreeDiff(worktree)
+  }
+
+  /** Merges the daemon branch into the original folder, restores the chat's folder, cleans up. */
+  async mergeDaemonWorktree(conversationId: string): Promise<void> {
+    const conversation = this.idle(conversationId)
+    const worktree = conversation.daemon?.worktree
+    if (!worktree) throw new ChatError('This chat has no daemon worktree to merge.')
+    const summary = await mergeWorktree(worktree)
+    conversation.workspace = worktree.root
+    conversation.daemon = { ...conversation.daemon!, worktree: undefined }
+    this.audit?.record({ type: 'worktree_merge', conversationId, detail: summary.split('\n')[0] })
+    this.changed(conversation)
+  }
+
+  /** Throws the daemon's worktree away (checkout + branch) and restores the chat's folder. */
+  async discardDaemonWorktree(conversationId: string): Promise<void> {
+    const conversation = this.idle(conversationId)
+    const worktree = conversation.daemon?.worktree
+    if (!worktree) throw new ChatError('This chat has no daemon worktree to discard.')
+    await removeDaemonWorktree(worktree)
+    conversation.workspace = worktree.root
+    conversation.daemon = { ...conversation.daemon!, worktree: undefined }
+    this.audit?.record({ type: 'worktree_discard', conversationId, detail: worktree.branch })
     this.changed(conversation)
   }
 
@@ -801,9 +1065,22 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     stopped.catch(() => {})
 
     const run = async () => {
-      const provider = providerById(model.provider)
-      const credentials = this.credentials.get(model.provider)
-      if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
+      // Fallback chain: if the chosen model cannot even start (provider down,
+      // rate-limited, key missing), the next model in Settings takes over —
+      // but only while this reply has produced nothing yet, so work already
+      // done is never repeated or doubled.
+      const chain = [model, ...(this.store.settings.fallbackModels ?? [])].filter(
+        (entry, i, all) => all.findIndex((e) => e.provider === entry.provider && e.id === entry.id) === i,
+      )
+      let chainAt = 0
+      let current = model
+      const advanceChain = (): boolean => {
+        if (chainAt >= chain.length - 1) return false
+        chainAt++
+        current = chain[chainAt]
+        answer.model = current
+        return true
+      }
 
       // Long chats fold their early turns into a summary before they crowd the model out.
       await this.maybeCompact(conversation, model, controller.signal)
@@ -814,14 +1091,23 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
       // Each round is one request. It ends when the model answers instead of asking for a tool.
       for (let round = 0; round < MAX_ROUNDS; round++) {
+        const provider = providerById(current.provider)
+        const credentials = this.credentials.get(current.provider)
+        if (!credentials) {
+          if (advanceChain()) {
+            round--
+            continue
+          }
+          throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
+        }
         // The answer so far is part of the history, so the model sees its own earlier turns.
         const history = conversation.messages.filter((entry) => entry !== answer).slice(conversation.compactedCount ?? 0)
         const stream = streamReply(
           provider,
           credentials,
           {
-            model: model.id,
-            maxOutput: this.cache.get(model.provider)?.models.find((entry) => entry.id === model.id)?.maxOutput,
+            model: current.id,
+            maxOutput: this.cache.get(current.provider)?.models.find((entry) => entry.id === current.id)?.maxOutput,
             system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name, agentContextOf(workspace, this.store.settings.autoApprove, conversation)),
             messages: toWire([...history, answer]),
             tools: offerTools
@@ -869,6 +1155,15 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
             offerTools = false
             continue
           }
+          if (!answer.content.trim() && !answer.steps?.length && !controller.signal.aborted && advanceChain()) {
+            this.audit?.record({
+              type: 'model_fallback',
+              conversationId: conversation.id,
+              detail: `${current.provider}/${current.id}`,
+            })
+            round = -1
+            continue
+          }
           throw error
         }
         flush()
@@ -878,7 +1173,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       }
       // Twelve rounds of tools and still nothing to read is a failure, not an answer.
       if (!answer.content.trim() && !answer.steps?.length) {
-        throw new ChatError(`${provider.name} sent an empty reply. Try again.`)
+        throw new ChatError(`${providerById(current.provider).name} sent an empty reply. Try again.`)
       }
     }
 
@@ -905,8 +1200,27 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         else this.emit({ type: 'conversations', conversations: this.store.summaries() })
         // Daemon: keep working toward the goal, round by round, until the
         // model says done, the user stops it, or the rounds run out.
+        // Track what the daemon's rounds cost, so a budget cap can stop it.
+        if (daemon?.active && !answer.error) {
+          const cost = estimateCost(answer.model ?? model, answer.usage, this.store.settings.modelPricing)
+          if (cost !== undefined) daemon.spentUsd = (daemon.spentUsd ?? 0) + cost
+        }
         if (daemon?.active && !daemonDone && !answer.error && !controller.signal.aborted) {
-          if (this.daemonContinue(conversation, model, surface)) return
+          const cap = this.store.settings.daemonBudgetUsd
+          if (cap && cap > 0 && (daemon.spentUsd ?? 0) >= cap) {
+            conversation.messages.push(
+              message(
+                'assistant',
+                `Daemon stopped — it reached its $${cap} budget cap (${formatCost(daemon.spentUsd ?? 0)} spent over ${daemon.rounds} round${daemon.rounds === 1 ? '' : 's'}). Raise or remove the cap in Settings → General to resume.`,
+              ),
+            )
+            this.audit?.record({
+              type: 'daemon_budget_stop',
+              conversationId: conversation.id,
+              detail: formatCost(daemon.spentUsd ?? 0),
+            })
+            this.changed(conversation)
+          } else if (this.daemonContinue(conversation, model, surface)) return
         }
         if (daemon?.active) {
           conversation.daemon = { ...daemon, active: false }
@@ -950,7 +1264,9 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       // the PC waits here, and stopping counts as a refusal.
       const needsPermission = PERMISSION_TOOLS.has(call.name) || this.mcp.has(call.name)
       const auto = needsPermission && this.store.settings.autoApprove
-      if (needsPermission && !auto && !(await this.waitForUser(step, conversation, signal))) {
+      const decision: ApprovalDecision =
+        needsPermission && !auto ? await this.waitForUser(step, conversation, signal) : { approved: true }
+      if (!decision.approved) {
         step.status = 'rejected'
         step.result =
           call.name === 'run_command'
@@ -968,6 +1284,16 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
                   : 'The user did not allow this change. Ask what they would prefer, or answer without touching the file.'
         this.announce(conversation)
         return
+      }
+      // Per-hunk approval: the user picked which hunks to keep, so write exactly that.
+      if (
+        decision.content !== undefined &&
+        (call.name === 'write_file' || call.name === 'edit_file') &&
+        typeof call.input.path === 'string'
+      ) {
+        if (decision.content.length > 2_000_000) throw new ChatError('That edited change was too large to apply.')
+        call = { ...call, name: 'write_file', input: { path: call.input.path, content: decision.content } }
+        step.edited = true
       }
       if (auto) step.auto = true
       if (call.name === 'run_command') {
@@ -1120,6 +1446,15 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     } catch (error) {
       step.status = signal.aborted ? 'rejected' : 'failed'
       step.result = signal.aborted ? 'The reply was stopped before this was done.' : messageOf(error)
+    } finally {
+      this.audit?.record({
+        type: 'tool',
+        conversationId: conversation.id,
+        tool: step.name,
+        path: step.path,
+        status: step.status,
+        detail: step.auto ? 'auto-approved' : step.edited ? 'edited by user' : undefined,
+      })
     }
     this.announce(conversation)
   }
@@ -1536,16 +1871,16 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   }
 
   /** Resolves once the user has allowed or refused a change. Stopping counts as a refusal. */
-  private waitForUser(step: ToolStep, conversation: Conversation, signal: AbortSignal): Promise<boolean> {
+  private waitForUser(step: ToolStep, conversation: Conversation, signal: AbortSignal): Promise<ApprovalDecision> {
     // A listener added to a signal that has already fired would never be called.
-    if (signal.aborted) return Promise.resolve(false)
-    return new Promise<boolean>((resolve) => {
-      const done = (allowed: boolean) => {
+    if (signal.aborted) return Promise.resolve({ approved: false })
+    return new Promise<ApprovalDecision>((resolve) => {
+      const done = (decision: ApprovalDecision) => {
         this.approvals.delete(step.id)
         signal.removeEventListener('abort', onAbort)
-        resolve(allowed)
+        resolve(decision)
       }
-      const onAbort = () => done(false)
+      const onAbort = () => done({ approved: false })
       signal.addEventListener('abort', onAbort, { once: true })
       this.approvals.set(step.id, done)
       this.onNeedsYou?.('approval', conversation)
