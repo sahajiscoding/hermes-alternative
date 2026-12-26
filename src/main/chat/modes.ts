@@ -43,6 +43,8 @@ export interface AgentContext {
   plan?: boolean
   /** Summary of the compacted-away early turns. */
   summary?: string
+  /** Durable facts remembered about the user from earlier chats. */
+  memory?: string
 }
 
 export function systemPrompt(mode: ChatMode, instructions: string, folder?: string, context?: AgentContext): string {
@@ -54,6 +56,7 @@ export function systemPrompt(mode: ChatMode, instructions: string, folder?: stri
       'Look around before guessing: list_files and glob_files to find things, read_file to read them, search_files to find text. For anything with several steps, call update_todos first and keep it current.',
       'Read a file before you change it, and keep changes small and exact with edit_file where you can.',
       'You can run commands with run_command — tests, builds, git, and installs such as “npm install”. One command per call, with a short timeout for quick ones.',
+      'For anything long-running — a dev server, a test watcher — open a named terminal with terminal_start and keep talking to it with terminal_write and terminal_read; terminal_kill ends it. One-shot jobs still belong in run_command.',
       'For a side question that needs broad looking — searching much of the folder, reading several files, a second opinion — delegate it: a read-only helper explores and reports back, keeping your own context clean. Give it a precise, self-contained task.',
       'For the web: web_fetch reads a page as text. When a page must be used rather than read, browser_open opens it in the Hermes browser window the user can watch; browser_snapshot lists what is on the page, browser_click and browser_type act on it, and browser_screenshot lets you see it as an image. Snapshot before acting and again after each action. To search the web, open a search engine in the browser. Every one of these waits for the user’s approval, so work step by step.',
       'To control another app on this PC, launch it with run_command (for example Start-Process on Windows, or the app’s own CLI) and drive it from there — the user approves each command before it runs.',
@@ -85,6 +88,8 @@ export function systemPrompt(mode: ChatMode, instructions: string, folder?: stri
     ].join(' '),
     context?.summary && `Summary of the earlier part of this conversation (it was compacted to keep this chat working; build on it, don't repeat it):\n${context.summary}`,
     context?.files && `Project context and what this folder has learned:\n${context.files}`,
+    context?.memory &&
+      `What you remember about this user from earlier chats. Use it quietly when it is relevant; do not recite it:\n${context.memory}`,
     context?.skills?.length &&
       `Skills this folder has taught you. Read the file when one fits the task:\n${context.skills
         .map((skill) => `- ${skill.name}: ${skill.description} (.hermes/skills/${skillSlug(skill.name)}/SKILL.md)`)

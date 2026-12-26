@@ -28,10 +28,12 @@ interface Parts {
   openTextFile?: () => Promise<string | null>
   /** Renders HTML to a PDF at a path the user picks. Same reason as above. */
   savePdf?: (name: string, html: string) => Promise<boolean>
+  /** Finishes a screen snip: crops the screen and starts a chat with the screenshot. Lives in main (Electron). */
+  finishSnip?: (rect: { x: number; y: number; width: number; height: number } | null) => Promise<string | null>
 }
 
 /** Builds the calls the desktop window and paired phones are allowed to make. */
-export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf }: Parts) {
+export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf, finishSnip }: Parts) {
   const chooseFolder = pickFolder ?? (async () => null)
   const writeTextFile =
     saveTextFile ??
@@ -64,6 +66,9 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     forkConversation: (...args) => chat.forkConversation(...args),
     setConversationTags: (...args) => chat.setConversationTags(...args),
     setDaemon: (...args) => chat.setDaemon(...args),
+    searchAllMessages: (...args) => chat.searchAllMessages(...args),
+    setProject: (...args) => chat.setProject(...args),
+    setChatBudget: (...args) => chat.setChatBudget(...args),
   }
 
   const desktopApi: DesktopApi = {
@@ -90,6 +95,15 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     daemonWorktreeDiff: (...args) => chat.daemonWorktreeDiff(...args),
     mergeDaemonWorktree: (...args) => chat.mergeDaemonWorktree(...args),
     discardDaemonWorktree: (...args) => chat.discardDaemonWorktree(...args),
+    addMemory: (...args) => chat.addMemory(...args),
+    deleteMemory: (...args) => chat.deleteMemory(...args),
+    clearMemory: (...args) => chat.clearMemory(...args),
+    saveProject: (...args) => chat.saveProject(...args),
+    deleteProject: (...args) => chat.deleteProject(...args),
+    startFixLoop: (...args) => chat.startFixLoop(...args),
+    stopFixLoop: (...args) => chat.stopFixLoop(...args),
+    openDaemonPr: (...args) => chat.openDaemonPr(...args),
+    finishSnip: async (rect) => (finishSnip ? finishSnip(rect) : null),
     saveFiles: async (...args) => chat.saveFiles(...args),
     compactConversation: (...args) => chat.compactConversation(...args),
     listWorkspaceFiles: async (...args) => chat.listWorkspaceFiles(...args),

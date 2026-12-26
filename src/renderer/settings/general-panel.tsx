@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import type { DesktopApi, ModelRef, ProviderState, Settings, Theme } from '../../shared/types'
+import type { DesktopApi, FolderProfile, ModelRef, PromptTemplate, ProviderState, Settings, Theme } from '../../shared/types'
 import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
 import { Button, Confirm, Problem, fieldClass } from '../ui'
 import { Row, useCall } from './settings-dialog'
+import { Toggle } from './toggle'
 
 const THEMES: [Theme, string][] = [
   ['dark', 'Dark'],
@@ -67,6 +68,10 @@ export function GeneralPanel({
   const [daemonBudgetText, setDaemonBudgetText] = useState(settings.daemonBudgetUsd ? String(settings.daemonBudgetUsd) : '')
   const [daemonGoalsText, setDaemonGoalsText] = useState((settings.daemonGoals ?? []).join('\n'))
   const [hotkeyText, setHotkeyText] = useState(settings.quickHotkey ?? 'CommandOrControl+Alt+H')
+  const [snipText, setSnipText] = useState(settings.snipHotkey ?? 'CommandOrControl+Shift+S')
+  const [monthlyText, setMonthlyText] = useState(settings.monthlyBudgetUsd ? String(settings.monthlyBudgetUsd) : '')
+  const [templatesDraft, setTemplatesDraft] = useState<PromptTemplate[]>(settings.promptTemplates ?? [])
+  const templatesDirty = JSON.stringify(templatesDraft) !== JSON.stringify(settings.promptTemplates ?? [])
   const fallbackModels = settings.fallbackModels ?? []
   const connectedModels: ModelRef[] = providers
     .filter((provider) => provider.connected)
@@ -547,6 +552,206 @@ export function GeneralPanel({
           Delete all
         </Button>
       </Row>
+      <Row
+        title="Monthly spend alerts"
+        detail="Hermes notifies you (desktop notification and the audit log) when estimated spend over the last 30 days reaches 50%, 80% and 100% of this cap. Leave empty for no alerts."
+      >
+        <input
+          type="number"
+          min={0}
+          step={1}
+          value={monthlyText}
+          onChange={(event) => setMonthlyText(event.target.value)}
+          onBlur={() => {
+            const parsed = Number.parseFloat(monthlyText)
+            const next = Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+            if (next !== settings.monthlyBudgetUsd) {
+              void call(() =>
+                desktop.updateSettings({ monthlyBudgetUsd: next, spendAlertsFired: next === settings.monthlyBudgetUsd ? settings.spendAlertsFired : [] }),
+              )
+            }
+          }}
+          placeholder="Off"
+          aria-label="Monthly spend alert cap in USD"
+          className={`${fieldClass} w-28 shrink-0 text-right`}
+        />
+      </Row>
+
+      <Row
+        title="Secret redaction"
+        detail="Likely API keys, tokens and passwords are replaced with [redacted:…] in tool results, attachments and exports before they reach a model. Each removal is noted in the step and the audit log."
+      >
+        <Toggle
+          label="Redact likely secrets"
+          checked={settings.redactSecrets !== false}
+          disabled={busy}
+          onChange={(checked) =>
+            void call(() => desktop.updateSettings({ redactSecrets: checked ? undefined : false }))
+          }
+        />
+      </Row>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="snip-hotkey">
+          Snip hotkey
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Press this anywhere in Windows, drag a rectangle over anything on the primary screen, and a fresh chat
+          opens with the screenshot attached — ready for you to describe what you need.
+        </p>
+        <input
+          aria-label="Snip hotkey"
+          value={snipText}
+          onChange={(event) => setSnipText(event.target.value)}
+          onBlur={() => {
+            const value = snipText.trim()
+            const next = value && value !== 'CommandOrControl+Shift+S' ? value : undefined
+            if (next !== settings.snipHotkey) void call(() => desktop.updateSettings({ snipHotkey: next }))
+          }}
+          className={`${fieldClass} mt-2 w-72 font-mono text-xs`}
+        />
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium">Folder profiles</p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          How much an agent may do inside one folder, applied automatically to every chat working there. Read-only
+          refuses writes and commands like plan mode; full-auto skips approval prompts (use it only where you trust
+          the work).
+        </p>
+        <div className="mt-3 space-y-2">
+          {Object.entries(settings.folderProfiles ?? {}).map(([folder, preset]) => (
+            <div key={folder} className="flex items-center gap-2">
+              <p className="min-w-0 flex-1 truncate text-sm" title={folder}>
+                {folder}
+              </p>
+              <select
+                value={preset}
+                disabled={busy}
+                aria-label={`Profile for ${folder}`}
+                className={`${fieldClass} w-36 shrink-0`}
+                onChange={(event) =>
+                  void call(() =>
+                    desktop.updateSettings({
+                      folderProfiles: { ...(settings.folderProfiles ?? {}), [folder]: event.target.value as FolderProfile },
+                    }),
+                  )
+                }
+              >
+                <option value="readonly">Read-only</option>
+                <option value="normal">Normal</option>
+                <option value="full">Full-auto</option>
+              </select>
+              <Button
+                className="h-8 shrink-0"
+                disabled={busy}
+                aria-label={`Remove profile for ${folder}`}
+                onClick={() =>
+                  void call(async () => {
+                    const next = { ...(settings.folderProfiles ?? {}) }
+                    delete next[folder]
+                    await desktop.updateSettings({ folderProfiles: Object.keys(next).length ? next : undefined })
+                  })
+                }
+              >
+                Remove
+              </Button>
+            </div>
+          ))}
+          <Button
+            className="h-8"
+            disabled={busy}
+            onClick={() =>
+              void call(async () => {
+                const picked = await desktop.pickFolder()
+                if (!picked) return
+                await desktop.updateSettings({
+                  folderProfiles: { ...(settings.folderProfiles ?? {}), [picked]: 'normal' as FolderProfile },
+                })
+              })
+            }
+          >
+            Add a folder…
+          </Button>
+        </div>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium">Prompt templates</p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Reusable prompts with {'{{slots}}'} — the Templates button in the composer asks for each slot, then drops
+          the filled prompt into the message box.
+        </p>
+        <div className="mt-3 space-y-3">
+          {templatesDraft.map((template, index) => (
+            <div key={template.id} className="space-y-1.5 rounded-xl border border-line p-3">
+              <div className="flex items-center gap-2">
+                <input
+                  value={template.name}
+                  onChange={(event) =>
+                    setTemplatesDraft((current) =>
+                      current.map((entry, at) => (at === index ? { ...entry, name: event.target.value } : entry)),
+                    )
+                  }
+                  placeholder="Template name — e.g. Review a PR"
+                  aria-label="Template name"
+                  className={fieldClass}
+                />
+                <Button
+                  className="h-8 shrink-0"
+                  aria-label={`Delete template ${template.name || index + 1}`}
+                  onClick={() => setTemplatesDraft((current) => current.filter((_, at) => at !== index))}
+                >
+                  Delete
+                </Button>
+              </div>
+              <textarea
+                value={template.prompt}
+                onChange={(event) =>
+                  setTemplatesDraft((current) =>
+                    current.map((entry, at) => (at === index ? { ...entry, prompt: event.target.value } : entry)),
+                  )
+                }
+                placeholder="Prompt text with {{slots}} to fill in…"
+                aria-label="Template prompt"
+                rows={3}
+                className={`${fieldClass} w-full resize-y`}
+              />
+            </div>
+          ))}
+          <div className="flex gap-2">
+            <Button
+              className="h-8"
+              disabled={busy}
+              onClick={() =>
+                setTemplatesDraft((current) => [
+                  ...current,
+                  { id: crypto.randomUUID(), name: '', prompt: '' },
+                ])
+              }
+            >
+              Add template
+            </Button>
+            <Button
+              kind="primary"
+              className="h-8"
+              disabled={busy || !templatesDirty}
+              onClick={() =>
+                void call(() =>
+                  desktop.updateSettings({
+                    promptTemplates: templatesDraft.filter((t) => t.name.trim() && t.prompt.trim()).length
+                      ? templatesDraft.filter((t) => t.name.trim() && t.prompt.trim())
+                      : undefined,
+                  }),
+                )
+              }
+            >
+              Save templates
+            </Button>
+          </div>
+        </div>
+      </div>
+
       {error && <Problem>{error}</Problem>}
 
       <Confirm

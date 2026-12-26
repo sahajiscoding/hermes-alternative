@@ -21,6 +21,10 @@ import type {
   SkillInfo,
   Settings,
   UsageStats,
+  FolderProfile,
+  MemoryEntry,
+  MessageSearchHit,
+  Project,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
 import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
@@ -31,11 +35,16 @@ import type { DesktopDriver } from './desktop.js'
 import { McpClient, McpManager } from './mcp.js'
 import type { Embedder } from '../agent/semantic.js'
 import { estimateCost, formatCost, priceFor } from '../../shared/pricing.js'
+import { redactSecrets, scanSecrets } from '../../shared/secrets.js'
+import { TerminalSessions } from './terminals.js'
 import { AuditLog } from './audit.js'
 import {
+  commitDaemonWorktree,
   createDaemonWorktree,
   daemonWorktreeDiff as worktreeDiff,
   mergeDaemonWorktree as mergeWorktree,
+  openDaemonPullRequest,
+  pushDaemonBranch,
   removeDaemonWorktree,
 } from './worktree.js'
 import {
@@ -56,6 +65,8 @@ import type { ChatStore } from './store.js'
 const FLUSH_MS = 40
 /** How a daemon round's model says the goal is finished. Stripped from the shown reply. */
 const DAEMON_DONE = 'HERMES_DAEMON_DONE'
+/** How a fix-loop round's model says the command passes. Stripped from the shown reply. */
+const FIX_PASSED = 'HERMES_FIX_PASSED'
 /** How many times a model may use its tools before it has to answer. */
 const MAX_ROUNDS = 12
 /** Roughly 30k tokens of uncovered history triggers an automatic compaction. */
@@ -102,10 +113,15 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     private readonly desktop: DesktopDriver | null = null,
     /** Append-only record of tool calls and daemon events. Absent in tests that don't read it. */
     private readonly audit: AuditLog | null = null,
+    /** Called when estimated spend crosses a monthly alert level. Absent in tests. */
+    private readonly onSpendAlert: ((message: string) => void) | null = null,
   ) {}
 
   /** Configured MCP tool servers, started lazily on the first reply that can use them. */
   private readonly mcp = new McpManager(() => this.store.settings.mcpServers ?? [])
+
+  /** Named live shells behind the terminal_* tools. */
+  private readonly terminals = new TerminalSessions()
 
   get busy(): boolean {
     return this.running.size > 0
@@ -248,10 +264,39 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         mode: input.mode,
         messages: [],
         busy: false,
-        workspace: surface === 'desktop' ? (input.workspace ?? null) : null,
+        workspace:
+          surface === 'desktop'
+            ? (input.workspace ?? this.projectById(input.projectId)?.folder ?? null)
+            : null,
+        projectId: input.projectId,
         plan: Boolean(input.plan),
       }
       this.store.add(conversation)
+    }
+    // Per-chat budget: once a chat has spent its cap, new replies stop until it is raised.
+    if (conversation.budgetUsd && conversation.budgetUsd > 0) {
+      const spent = this.chatSpendUsd(conversation)
+      if (spent >= conversation.budgetUsd) {
+        throw new ChatError(
+          `This chat reached its ${formatCost(conversation.budgetUsd)} budget (${formatCost(spent)} spent). Raise or remove the cap from the chat menu to keep going.`,
+        )
+      }
+    }
+    // Attachments the model will read get the same secret redaction as tool results.
+    if (this.store.settings.redactSecrets !== false) {
+      for (const att of attachments) {
+        if (att.kind === 'text' && att.content) {
+          const hits = scanSecrets(att.content)
+          if (hits.length) {
+            att.content = redactSecrets(att.content)
+            this.audit?.record({
+              type: 'secret_redacted',
+              conversationId: conversation.id,
+              detail: hits.map((hit) => `${hit.type}×${hit.count}`).join(', '),
+            })
+          }
+        }
+      }
     }
     conversation.mode = input.mode
     const user = message('user', text)
@@ -572,6 +617,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     }
     for (const controller of this.running.values()) controller.abort()
     this.mcp.stopAll()
+    this.terminals.killAll()
   }
 
   // --- The folder a chat works in ------------------------------------------
@@ -966,6 +1012,327 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     return this.audit?.read() ?? ''
   }
 
+  // --- Memory, projects, search, budgets, fix loop (v2.1) -------------------
+
+  /** Adds one durable fact to long-term memory (deduplicated, capped). */
+  async addMemory(text: string): Promise<void> {
+    const clean = text.trim().replace(/\s+/g, ' ').slice(0, 300)
+    if (!clean) return
+    const entries = [...(this.store.settings.memory ?? [])]
+    if (entries.some((entry) => entry.text.toLowerCase() === clean.toLowerCase())) return
+    entries.push({ id: crypto.randomUUID(), text: clean, createdAt: Date.now() })
+    this.store.saveSettings({ memory: entries.slice(-300) })
+    this.emit({ type: 'settings', settings: this.store.settings })
+  }
+
+  /** Forgets one memory fact. */
+  async deleteMemory(id: string): Promise<void> {
+    const entries = (this.store.settings.memory ?? []).filter((entry) => entry.id !== id)
+    this.store.saveSettings({ memory: entries })
+    this.emit({ type: 'settings', settings: this.store.settings })
+  }
+
+  /** Forgets everything Hermes remembers. */
+  async clearMemory(): Promise<void> {
+    this.store.saveSettings({ memory: [] })
+    this.emit({ type: 'settings', settings: this.store.settings })
+  }
+
+  /** The memory block for system prompts: capped by count and characters. */
+  private memoryPrompt(): string | undefined {
+    const entries = this.store.settings.memory ?? []
+    if (!entries.length) return undefined
+    const lines: string[] = []
+    let chars = 0
+    for (const entry of entries.slice(-120)) {
+      const line = `- ${entry.text}`
+      chars += line.length
+      if (chars > 6000) break
+      lines.push(line)
+    }
+    return lines.length ? lines.join('\n') : undefined
+  }
+
+  /**
+   * After an ordinary reply, ask the (possibly routed) model for up to three
+   * durable facts worth remembering about the user. Best-effort and silent
+   * on any failure; loop rounds never reach this.
+   */
+  private async learnFromReply(conversation: Conversation, answer: ChatMessage): Promise<void> {
+    if (this.store.settings.memoryAutoLearn === false) return
+    const model0 = answer.model ?? this.store.settings.model
+    if (!model0) return
+    const model = this.routedModel(model0)
+    const provider = providerById(model.provider)
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials) return
+    const userText = [...conversation.messages].reverse().find((entry) => entry.role === 'user')?.content ?? ''
+    const exchange = `User: ${userText.slice(0, 2500)}\n\nAssistant: ${answer.content.slice(0, 2500)}`
+    if (exchange.length < 60) return
+    const stream = streamReply(
+      provider,
+      credentials,
+      {
+        model: model.id,
+        system:
+          'You extract durable facts about the user from one exchange: preferences, projects, tools, names, working style — things worth remembering next month, not facts about the task itself. Reply with ONLY a JSON array of up to 3 short strings (each under 120 characters). If nothing is worth remembering, reply with [].',
+        messages: [{ role: 'user', content: exchange }],
+        signal: new AbortController().signal,
+      },
+      this.fetcher,
+    )
+    let text = ''
+    for await (const chunk of stream) {
+      if (chunk.kind === 'text') text += chunk.text
+      if (text.length > 4000) break
+    }
+    const facts = parseFactList(text)
+    for (const fact of facts) await this.addMemory(fact)
+    if (facts.length) {
+      this.audit?.record({
+        type: 'memory_added',
+        conversationId: conversation.id,
+        detail: facts.join(' | ').slice(0, 200),
+      })
+    }
+  }
+
+  private projectById(id: string | undefined): Project | undefined {
+    if (!id) return undefined
+    return (this.store.settings.projects ?? []).find((project) => project.id === id)
+  }
+
+  /** Creates or updates a project. Resolves with the full list. */
+  async saveProject(project: Project): Promise<Project[]> {
+    const name = project.name.trim()
+    if (!name) throw new ChatError('A project needs a name.')
+    const clean: Project = {
+      id: project.id || crypto.randomUUID(),
+      name: name.slice(0, 60),
+      folder: project.folder?.trim() ? project.folder : null,
+      model: project.model ?? null,
+      instructions: (project.instructions ?? '').slice(0, 4000),
+      createdAt: project.createdAt || Date.now(),
+    }
+    const projects = [...(this.store.settings.projects ?? [])]
+    const at = projects.findIndex((entry) => entry.id === clean.id)
+    if (at >= 0) projects[at] = clean
+    else projects.push(clean)
+    this.store.saveSettings({ projects })
+    this.emit({ type: 'settings', settings: this.store.settings })
+    return projects
+  }
+
+  /** Deletes a project; its chats stay, just ungrouped. Resolves with the full list. */
+  async deleteProject(id: string): Promise<Project[]> {
+    const projects = (this.store.settings.projects ?? []).filter((project) => project.id !== id)
+    this.store.saveSettings({ projects })
+    for (const convId of this.store.ids()) {
+      const conv = this.store.get(convId)
+      if (conv && conv.projectId === id) {
+        conv.projectId = undefined
+        this.changed(conv)
+      }
+    }
+    this.emit({ type: 'settings', settings: this.store.settings })
+    return projects
+  }
+
+  /** Moves a chat into a project (or out, with null), giving it the project's folder. */
+  async setProject(conversationId: string, projectId: string | null): Promise<void> {
+    const conversation = this.require(conversationId)
+    const project = projectId ? this.projectById(projectId) : undefined
+    if (projectId && !project) throw new ChatError('That project no longer exists.')
+    conversation.projectId = project?.id
+    // Joining a project hands the chat its folder — unless a daemon worktree is using it.
+    if (project?.folder && !conversation.daemon?.worktree) conversation.workspace = project.folder
+    this.changed(conversation)
+  }
+
+  /** Global instructions plus the chat's project instructions, for the system prompt. */
+  private withProjectInstructions(conversation: Conversation): string {
+    const base = this.store.settings.instructions
+    const project = this.projectById(conversation.projectId)
+    if (!project?.instructions.trim()) return base
+    return `${base}\n\nInstructions for the project “${project.name}”:\n${project.instructions.trim()}`
+  }
+
+  /** Full-text search across every chat's messages, newest hits first. */
+  async searchAllMessages(query: string): Promise<MessageSearchHit[]> {
+    const needle = query.trim().toLowerCase()
+    if (needle.length < 2) return []
+    const hits: MessageSearchHit[] = []
+    for (const id of this.store.ids()) {
+      const conversation = this.store.get(id)
+      if (!conversation) continue
+      for (const entry of conversation.messages) {
+        if (!entry.content) continue
+        const at = entry.content.toLowerCase().indexOf(needle)
+        if (at < 0) continue
+        const start = Math.max(0, at - 70)
+        const end = Math.min(entry.content.length, at + needle.length + 90)
+        hits.push({
+          conversationId: conversation.id,
+          title: conversation.title,
+          messageId: entry.id,
+          role: entry.role === 'user' ? 'user' : 'assistant',
+          snippet: `${start > 0 ? '…' : ''}${entry.content.slice(start, end).replace(/\s+/g, ' ')}${end < entry.content.length ? '…' : ''}`,
+          at: entry.createdAt ?? conversation.updatedAt,
+        })
+      }
+    }
+    return hits.sort((a, b) => b.at - a.at).slice(0, 60)
+  }
+
+  /** Caps (or uncaps, with null) this chat's estimated spend. */
+  async setChatBudget(conversationId: string, usd: number | null): Promise<void> {
+    const conversation = this.require(conversationId)
+    conversation.budgetUsd = usd && usd > 0 ? usd : undefined
+    this.changed(conversation)
+  }
+
+  /** Estimated spend of one chat, from the token counts its replies reported. */
+  private chatSpendUsd(conversation: Conversation): number {
+    let total = 0
+    for (const entry of conversation.messages) {
+      if (entry.role !== 'assistant' || !entry.model) continue
+      total += estimateCost(entry.model, entry.usage, this.store.settings.modelPricing) ?? 0
+    }
+    return total
+  }
+
+  /** Estimated spend over the last 30 days, all chats. Drives the monthly alerts. */
+  private spendLast30dUsd(): number {
+    const since = Date.now() - 30 * 24 * 3600_000
+    let total = 0
+    for (const id of this.store.ids()) {
+      const conversation = this.store.get(id)
+      if (!conversation) continue
+      for (const entry of conversation.messages) {
+        if (entry.role !== 'assistant' || !entry.model || (entry.createdAt ?? 0) < since) continue
+        total += estimateCost(entry.model, entry.usage, this.store.settings.modelPricing) ?? 0
+      }
+    }
+    return total
+  }
+
+  /** Fires each monthly-budget level (50/80/100%) once per month when crossed. */
+  private checkSpendAlerts(): void {
+    const cap = this.store.settings.monthlyBudgetUsd
+    if (!cap || cap <= 0) return
+    const spent = this.spendLast30dUsd()
+    const now = new Date()
+    const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+    const fired = new Set(this.store.settings.spendAlertsFired ?? [])
+    const before = fired.size
+    for (const level of [0.5, 0.8, 1]) {
+      const key = `${month}:${Math.round(level * 100)}`
+      if (spent >= cap * level && !fired.has(key)) {
+        fired.add(key)
+        const label = level === 1 ? '100%' : `${Math.round(level * 100)}%`
+        const message = `Hermes estimated spend reached ${label} of your ${formatCost(cap)} monthly budget (${formatCost(spent)} in the last 30 days).`
+        this.audit?.record({ type: 'spend_alert', detail: message })
+        this.onSpendAlert?.(message)
+      }
+    }
+    if (fired.size !== before) {
+      this.store.saveSettings({ spendAlertsFired: [...fired].slice(-24) })
+    }
+  }
+
+  /** The permission preset for a folder: read-only, normal, or full-auto. */
+  private folderProfileFor(folder: string): FolderProfile {
+    const profiles = this.store.settings.folderProfiles
+    if (!profiles) return 'normal'
+    const key = profileKey(folder)
+    for (const [candidate, preset] of Object.entries(profiles)) {
+      if (profileKey(candidate) === key) return preset
+    }
+    return 'normal'
+  }
+
+  /**
+   * Starts the test-and-fix loop: the model runs the command, fixes what
+   * fails, and says when it passes — round by round, like a daemon scoped
+   * to one command. Approvals still apply to every command it runs.
+   */
+  async startFixLoop(id: string, command: string): Promise<void> {
+    const conversation = this.store.get(id)
+    if (!conversation) throw new ChatError('That chat could not be found.')
+    const trimmed = command.trim()
+    if (!trimmed) throw new ChatError('The fix loop needs a command — for example “npm test”.')
+    if (!conversation.workspace) {
+      throw new ChatError('Pick a folder for this chat first — the loop runs its command there.')
+    }
+    if (conversation.busy) throw new ChatError('Wait for the current reply to finish, then start the fix loop.')
+    conversation.fixLoop = { command: trimmed, rounds: 0, maxRounds: 10, active: true }
+    this.audit?.record({ type: 'fixloop_start', conversationId: id, detail: trimmed })
+    this.changed(conversation)
+    const model =
+      [...conversation.messages].reverse().find((entry) => entry.model)?.model ?? this.store.settings.model
+    if (model) this.fixContinue(conversation, model, 'desktop')
+  }
+
+  /** Stops the test-and-fix loop after the current reply. */
+  async stopFixLoop(id: string): Promise<void> {
+    const conversation = this.store.get(id)
+    if (!conversation?.fixLoop?.active) return
+    conversation.fixLoop = { ...conversation.fixLoop, active: false }
+    this.audit?.record({ type: 'fixloop_stop', conversationId: id, detail: conversation.fixLoop.command })
+    this.changed(conversation)
+  }
+
+  /** Appends the next fix-loop round's instruction and starts its reply. False when out of rounds. */
+  private fixContinue(conversation: Conversation, model: ModelRef, surface: Surface): boolean {
+    const loop = conversation.fixLoop
+    if (!loop?.active || loop.rounds >= loop.maxRounds) return false
+    loop.rounds++
+    conversation.messages.push(
+      message(
+        'user',
+        `[Fix loop round ${loop.rounds} of ${loop.maxRounds}] Run \`${loop.command}\` now. If everything passes, say so plainly and end your reply with the line ${FIX_PASSED}. If anything fails, fix the cause, run it again if you can, and briefly say what was wrong. Do not declare success unless the command actually passed.`,
+      ),
+    )
+    this.changed(conversation)
+    this.reply(conversation, model, surface)
+    return true
+  }
+
+  /** Commits any uncommitted daemon work, pushes the branch, and opens a GitHub PR. */
+  async openDaemonPr(conversationId: string): Promise<string> {
+    const conversation = this.store.get(conversationId)
+    if (!conversation) throw new ChatError('That chat could not be found.')
+    const worktree = conversation.daemon?.worktree
+    if (!worktree) throw new ChatError('This chat has no daemon worktree to open a pull request from.')
+    await commitDaemonWorktree(worktree)
+    await pushDaemonBranch(worktree)
+    const url = await openDaemonPullRequest(worktree, conversation.daemon?.goal ?? 'Hermes daemon work')
+    this.audit?.record({ type: 'pr_opened', conversationId, detail: url })
+    return url
+  }
+
+  /** A fresh chat holding a screenshot (from the snip hotkey), waiting for the user's first words. */
+  createChatWithAttachment(dataUrl: string, name: string): string {
+    const now = Date.now()
+    const conversation: Conversation = {
+      id: crypto.randomUUID(),
+      title: 'Screenshot',
+      pinned: false,
+      createdAt: now,
+      updatedAt: now,
+      mode: this.store.settings.mode,
+      messages: [],
+      busy: false,
+      workspace: null,
+    }
+    const entry = message('user', '')
+    entry.attachments = [{ name, kind: 'image', size: dataUrl.length, dataUrl }]
+    conversation.messages.push(entry)
+    this.store.add(conversation)
+    this.announce(conversation)
+    return conversation.id
+  }
+
   /** What a daemon changed in its worktree, against the commit it forked from. */
   async daemonWorktreeDiff(conversationId: string): Promise<string> {
     const conversation = this.require(conversationId)
@@ -1087,7 +1454,9 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
       // Not every model will take tools. If one refuses them, carry on as a plain chat.
       let offerTools = workspace !== null
-      const mcpTools = offerTools && !conversation.plan ? await this.mcp.definitions() : []
+      const profile = workspace ? this.folderProfileFor(workspace.root) : 'normal'
+      const readOnlyMode = conversation.plan || profile === 'readonly'
+      const mcpTools = offerTools && !readOnlyMode ? await this.mcp.definitions() : []
 
       // Each round is one request. It ends when the model answers instead of asking for a tool.
       for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -1108,10 +1477,15 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
           {
             model: current.id,
             maxOutput: this.cache.get(current.provider)?.models.find((entry) => entry.id === current.id)?.maxOutput,
-            system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name, agentContextOf(workspace, this.store.settings.autoApprove, conversation)),
+            system: systemPrompt(
+              conversation.mode,
+              this.withProjectInstructions(conversation),
+              workspace?.name,
+              agentContextOf(workspace, this.store.settings.autoApprove, conversation, this.memoryPrompt()),
+            ),
             messages: toWire([...history, answer]),
             tools: offerTools
-              ? [...(conversation.plan ? TOOLS.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : TOOLS), ...mcpTools]
+              ? [...(readOnlyMode ? TOOLS.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : TOOLS), ...mcpTools]
               : undefined,
             signal: controller.signal,
           },
@@ -1193,6 +1567,11 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         // A daemon agent says when it is done; the marker is machinery, not prose.
         const daemon = conversation.daemon
         const daemonDone = Boolean(daemon?.active && answer.content.includes(DAEMON_DONE))
+        const fixLoop = conversation.fixLoop
+        const fixPassed = Boolean(fixLoop?.active && answer.content.includes(FIX_PASSED))
+        if (fixPassed) {
+          answer.content = answer.content.replace(new RegExp(`\n?${FIX_PASSED}\s*$`), '').trimEnd()
+        }
         if (daemonDone) {
           answer.content = answer.content.replace(new RegExp(`\\n?${DAEMON_DONE}\\s*$`), '').trimEnd()
         }
@@ -1226,6 +1605,57 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
           conversation.daemon = { ...daemon, active: false }
           this.changed(conversation)
         }
+        // Test-and-fix loop: the model reports the command green (marker), the
+        // chat budget runs out, or the rounds do — otherwise another round.
+        if (fixLoop?.active && !answer.error && !controller.signal.aborted) {
+          const cost = estimateCost(answer.model ?? model, answer.usage, this.store.settings.modelPricing)
+          if (cost !== undefined) fixLoop.spentUsd = (fixLoop.spentUsd ?? 0) + cost
+          const capped =
+            conversation.budgetUsd != null &&
+            conversation.budgetUsd > 0 &&
+            this.chatSpendUsd(conversation) >= conversation.budgetUsd
+          if (capped) {
+            conversation.messages.push(
+              message(
+                'assistant',
+                `Fix loop stopped — this chat reached its ${formatCost(conversation.budgetUsd ?? 0)} budget (${formatCost(this.chatSpendUsd(conversation))} spent). Raise or remove the cap to resume.`,
+              ),
+            )
+            this.audit?.record({ type: 'fixloop_budget_stop', conversationId: conversation.id, detail: fixLoop.command })
+            this.changed(conversation)
+          } else if (fixPassed) {
+            conversation.messages.push(
+              message(
+                'assistant',
+                `\`${fixLoop.command}\` passes — fix loop finished after ${fixLoop.rounds} round${fixLoop.rounds === 1 ? '' : 's'} (${formatCost(fixLoop.spentUsd ?? 0)}).`,
+              ),
+            )
+            this.audit?.record({ type: 'fixloop_done', conversationId: conversation.id, detail: fixLoop.command })
+            this.changed(conversation)
+          } else if (this.fixContinue(conversation, model, surface)) {
+            return
+          } else {
+            conversation.messages.push(
+              message(
+                'assistant',
+                `Fix loop stopped after ${fixLoop.maxRounds} rounds — \`${fixLoop.command}\` still is not green. Run it yourself to see the latest output, then start the loop again when ready.`,
+              ),
+            )
+            this.changed(conversation)
+          }
+        }
+        if (fixLoop?.active) {
+          conversation.fixLoop = { ...fixLoop, active: false }
+          this.changed(conversation)
+        }
+        if (!answer.error && !controller.signal.aborted) {
+          this.checkSpendAlerts()
+          // Learn from ordinary exchanges only — loop goads would teach the wrong lessons.
+          const prevUser = [...conversation.messages].slice(0, -1).reverse().find((entry) => entry.role === 'user')
+          const loopRound =
+            prevUser?.content.startsWith('[Daemon round') || prevUser?.content.startsWith('[Fix loop round')
+          if (!loopRound) void this.learnFromReply(conversation, answer).catch(() => {})
+        }
         if (!answer.error && !controller.signal.aborted) this.onNeedsYou?.('finished', conversation)
       })
   }
@@ -1255,6 +1685,15 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       this.announce(conversation)
       return
     }
+    // A read-only folder profile (Settings → General) refuses writes and commands the same way.
+    const profile = this.folderProfileFor(workspace.root)
+    if (profile === 'readonly' && !READ_ONLY_TOOLS.has(call.name)) {
+      step.status = 'failed'
+      step.result =
+        'This folder is set to read-only (Settings → General → Folder profiles), so changes and commands are refused here. Change the profile to allow them.'
+      this.announce(conversation)
+      return
+    }
     if (CHANGES_FILES.has(call.name)) this.lookBefore(workspace, step, call)
     this.announce(conversation)
 
@@ -1263,7 +1702,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       // Auto-approve trusts the agent outright; otherwise anything that touches
       // the PC waits here, and stopping counts as a refusal.
       const needsPermission = PERMISSION_TOOLS.has(call.name) || this.mcp.has(call.name)
-      const auto = needsPermission && this.store.settings.autoApprove
+      const auto = needsPermission && (this.store.settings.autoApprove || profile === 'full')
       const decision: ApprovalDecision =
         needsPermission && !auto ? await this.waitForUser(step, conversation, signal) : { approved: true }
       if (!decision.approved) {
@@ -1437,6 +1876,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         fetchFn: this.fetcher,
         desktop: this.desktop ?? undefined,
         embed: this.embedderFor(answer.model ?? this.store.settings.model),
+        terminals: this.terminals,
       })
       step.status = 'done'
       step.result = outcome.result
@@ -1447,6 +1887,22 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       step.status = signal.aborted ? 'rejected' : 'failed'
       step.result = signal.aborted ? 'The reply was stopped before this was done.' : messageOf(error)
     } finally {
+      // Secrets never ride back to the model or linger readable in the transcript.
+      if (this.store.settings.redactSecrets !== false && step.result) {
+        const hits = scanSecrets(step.result)
+        if (hits.length) {
+          step.result = `${redactSecrets(step.result)}\n[${hits
+            .map((hit) => `${hit.count}× ${hit.type}`)
+            .join(', ')} redacted — Settings → General can turn this off.]`
+          this.audit?.record({
+            type: 'secret_redacted',
+            conversationId: conversation.id,
+            tool: step.name,
+            path: step.path,
+            detail: hits.map((hit) => `${hit.type}×${hit.count}`).join(', '),
+          })
+        }
+      }
       this.audit?.record({
         type: 'tool',
         conversationId: conversation.id,
@@ -1995,13 +2451,19 @@ function refusesTools(error: unknown): boolean {
  * chats), whether plan mode and auto-approve apply, and the summary standing
  * in for compacted turns.
  */
-function agentContextOf(workspace: Workspace | null, autoApprove: boolean, conversation: Conversation) {
+function agentContextOf(
+  workspace: Workspace | null,
+  autoApprove: boolean,
+  conversation: Conversation,
+  memory?: string,
+) {
   return {
     files: workspace?.contextFiles() || undefined,
     skills: workspace?.skillsIndex(),
     autoApprove,
     plan: conversation.plan || undefined,
     summary: conversation.summary,
+    memory,
   }
 }
 
@@ -2071,6 +2533,32 @@ function transcriptOf(messages: ChatMessage[], priorSummary?: string): string {
   })
   const body = [...(priorSummary ? [`Earlier summary:\n${priorSummary}`] : []), ...lines].join('\n\n')
   return body.length > 60_000 ? `${body.slice(0, 59_900)}…` : body
+}
+
+/** Parses the JSON fact list memory extraction asks for. Anything else is "nothing learned". */
+function parseFactList(text: string): string[] {
+  const match = text.match(/\[[\s\S]*\]/)
+  if (match) {
+    try {
+      const parsed: unknown = JSON.parse(match[0])
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((value): value is string => typeof value === 'string')
+          .map((value) => value.trim())
+          .filter(Boolean)
+          .slice(0, 3)
+      }
+    } catch {
+      // Not JSON after all — falls through to nothing learned.
+    }
+  }
+  return []
+}
+
+/** Folder-profile lookup key: resolved, and case-folded where paths do not care. */
+function profileKey(folder: string): string {
+  const resolved = path.resolve(folder)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
 function messageOf(error: unknown): string {

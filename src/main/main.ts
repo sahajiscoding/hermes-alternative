@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerSaveBlocker, safeStorage, shell, Tray } from 'electron'
+import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerSaveBlocker, safeStorage, screen, shell, Tray } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import electronUpdater from 'electron-updater'
@@ -39,12 +39,16 @@ function start(): void {
   const store = new ChatStore(dataDir)
 
   const emit = (event: AppEvent) => {
-    if (event.type === 'settings') registerQuickHotkey()
+    if (event.type === 'settings') {
+      registerQuickHotkey()
+      registerSnipHotkey()
+    }
     mainWindow?.webContents.send('hermes:event', event)
     const phoneEvent = eventForPhone(event)
     if (phoneEvent) phone.broadcast(phoneEvent)
     keepAwake(chat.busy || phone.connected)
   }
+  emitEvent = emit
 
   chat = new ChatService(
     store,
@@ -55,8 +59,16 @@ function start(): void {
     new ElectronScreenDriver(),
     new ElectronDesktopDriver(),
     new AuditLog(dataDir),
+    (message) => {
+      try {
+        if (Notification.isSupported()) new Notification({ title: 'Hermes spend alert', body: message }).show()
+      } catch {
+        // Notifications are a courtesy; never let one break a reply.
+      }
+    },
   )
   registerQuickHotkey()
+  registerSnipHotkey()
   const push = new PushService(dataDir)
   // Scheduled tasks: each due one starts a chat by itself; replies ping the user as usual.
   const tasks = new TaskRunner({
@@ -102,7 +114,7 @@ function start(): void {
     call: (method, args) => api.fromPhone(method, args),
     onChange: (state) => emit({ type: 'phone', phone: state }),
   })
-  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf })
+  const api = createApi({ store, chat, updater, phone: () => phone, onSettings, pickFolder, saveTextFile, openTextFile, savePdf, finishSnip })
 
   async function onSettings(settings: Settings, patch: Partial<Settings>): Promise<void> {
     if (patch.theme) nativeTheme.themeSource = settings.theme
@@ -266,13 +278,115 @@ function toggleQuickWindow(): void {
     .catch(() => {})
 }
 
+let snipWindow: BrowserWindow | null = null
+let registeredSnipHotkey = ''
+/** Set by start(): lets module-level helpers emit app events (snip → open the new chat). */
+let emitEvent: ((event: AppEvent) => void) | null = null
+
+/** (Re)binds the snip hotkey from settings. */
+function registerSnipHotkey(): void {
+  const accelerator = chat.settings().snipHotkey?.trim() || 'CommandOrControl+Shift+S'
+  if (accelerator === registeredSnipHotkey) return
+  if (registeredSnipHotkey) globalShortcut.unregister(registeredSnipHotkey)
+  registeredSnipHotkey = globalShortcut.register(accelerator, () => toggleSnipWindow()) ? accelerator : ''
+  if (!registeredSnipHotkey) console.warn(`[main] Snip hotkey "${accelerator}" is unavailable (already taken?).`)
+}
+
+/** Covers the primary screen with a transparent window; the renderer draws the selection. */
+function toggleSnipWindow(): void {
+  if (snipWindow && !snipWindow.isDestroyed()) {
+    snipWindow.close()
+    return
+  }
+  const display = screen.getPrimaryDisplay()
+  const window = new BrowserWindow({
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(import.meta.dirname, '../preload/preload.cjs'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  snipWindow = window
+  window.on('closed', () => {
+    if (snipWindow === window) snipWindow = null
+  })
+  const devServer = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL
+  const ready = devServer
+    ? window.loadURL(`${devServer}${devServer.includes('?') ? '&' : '?'}snip=1`)
+    : window.loadFile(path.join(rendererDir, 'index.html'), { search: 'snip=1' })
+  void ready
+    .then(() => {
+      if (!window.isDestroyed()) {
+        window.show()
+        window.focus()
+      }
+    })
+    .catch(() => {})
+}
+
+/**
+ * Crops the primary screen to the snip rectangle (CSS pixels), starts a chat
+ * with the screenshot attached, and tells the main window to open it.
+ * A null (or tiny) rectangle just closes the overlay.
+ */
+async function finishSnip(rect: { x: number; y: number; width: number; height: number } | null): Promise<string | null> {
+  const window = snipWindow
+  snipWindow = null
+  if (window && !window.isDestroyed()) window.close()
+  if (!rect || rect.width < 8 || rect.height < 8) return null
+  try {
+    const display = screen.getPrimaryDisplay()
+    const scale = display.scaleFactor || 1
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) },
+    })
+    const source = sources.find((entry) => entry.display_id === String(display.id)) ?? sources[0]
+    if (!source) return null
+    const shot = source.thumbnail
+    const ratioX = shot.getSize().width / display.size.width
+    const ratioY = shot.getSize().height / display.size.height
+    let image = shot.crop({
+      x: Math.max(0, Math.round(rect.x * ratioX)),
+      y: Math.max(0, Math.round(rect.y * ratioY)),
+      width: Math.max(1, Math.round(rect.width * ratioX)),
+      height: Math.max(1, Math.round(rect.height * ratioY)),
+    })
+    const { width, height } = image.getSize()
+    if (Math.max(width, height) > 1600) {
+      image = image.resize(width >= height ? { width: 1600 } : { height: 1600 })
+    }
+    const id = chat.createChatWithAttachment(image.toDataURL(), 'screenshot.png')
+    showWindow()
+    emitEvent?.({ type: 'openConversation', id })
+    return id
+  } catch (error) {
+    console.error('[main] Snip failed:', error)
+    return null
+  }
+}
+
 /** The tray icon that keeps Hermes (and its daemon agents) alive in the background. */
 function ensureTray(): void {
   if (tray) return
   // Packaged builds ship the icon as an extra resource; dev reads it from the repo.
   const candidates = [
     path.join(process.resourcesPath, 'icon.ico'),
+    path.join(process.resourcesPath, 'icon.png'),
     path.join(__dirname, '..', '..', 'resources', 'icon.ico'),
+    path.join(__dirname, '..', '..', 'resources', 'icon.png'),
   ]
   const image = nativeImage.createFromPath(candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[0])
   tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image)
@@ -280,6 +394,7 @@ function ensureTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: 'Open Hermes', click: () => showWindow() },
+      { label: 'Snip screen', click: () => toggleSnipWindow() },
       { type: 'separator' },
       { label: 'Quit Hermes', click: () => { quitting = true; app.quit() } },
     ]),

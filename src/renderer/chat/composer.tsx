@@ -74,6 +74,8 @@ interface Props {
   watchOn?: boolean
   watchImage?: string | null
   onWatchToggle?: (on: boolean) => void
+  /** Extra pill buttons (templates, split view, fix loop) rendered after the built-in pills. */
+  toolbarExtra?: ReactNode
 }
 
 export function Composer({
@@ -100,6 +102,7 @@ export function Composer({
   watchOn,
   watchImage,
   onWatchToggle,
+  toolbarExtra,
 }: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
@@ -664,6 +667,7 @@ export function Composer({
             <span className="max-sm:hidden">Watch</span>
           </button>
         )}
+        {toolbarExtra}
         <div className="ml-auto flex shrink-0 items-center gap-3">
           <button
             type="button"

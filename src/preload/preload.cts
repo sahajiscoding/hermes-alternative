@@ -64,6 +64,18 @@ const methods = [
   'forkConversation',
   'setConversationTags',
   'setDaemon',
+  'searchAllMessages',
+  'setProject',
+  'setChatBudget',
+  'addMemory',
+  'deleteMemory',
+  'clearMemory',
+  'saveProject',
+  'deleteProject',
+  'startFixLoop',
+  'stopFixLoop',
+  'openDaemonPr',
+  'finishSnip',
 ]
 
 contextBridge.exposeInMainWorld('hermes', {

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { ChatError, type ToolDefinition } from '../chat/providers.js'
 import type { SearchProvider } from '../../shared/types.js'
 import type { DesktopDriver } from '../chat/desktop.js'
+import type { TerminalSessions } from '../chat/terminals.js'
 import { extractPdfText } from './pdf.js'
 import { semanticSearch, type Embedder } from './semantic.js'
 import { MEMORY_PATH, SKILLS_DIR, skillSlug, type Change, type Workspace } from './workspace.js'
@@ -466,6 +467,50 @@ export const TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: 'terminal_start',
+    description:
+      'Open a named live shell in the folder that stays alive between calls — for dev servers, watchers and anything long-running. Give it a name like "server" or "tests" to talk to it later. An optional first command runs in it right away.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Session name to reuse later, such as "server".' },
+        command: { type: 'string', description: 'Optional first line to run in the shell.' },
+      },
+    },
+  },
+  {
+    name: 'terminal_write',
+    description:
+      'Send a line of input to a terminal opened with terminal_start. The user approves first — this runs commands.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'The session name from terminal_start.' },
+        input: { type: 'string', description: 'The line to send, such as a command or a Ctrl-C (\u0003).' },
+      },
+      required: ['name', 'input'],
+    },
+  },
+  {
+    name: 'terminal_read',
+    description:
+      'Read what a terminal printed since the last read (or since it started). Say whether it is still running and its exit code when it has ended.',
+    parameters: {
+      type: 'object',
+      properties: { name: { type: 'string', description: 'The session name from terminal_start.' } },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'terminal_kill',
+    description: 'End a terminal session opened with terminal_start.',
+    parameters: {
+      type: 'object',
+      properties: { name: { type: 'string', description: 'The session name from terminal_start.' } },
+      required: ['name'],
+    },
+  },
+  {
     name: 'browser_close',
     description: 'Close the Hermes browser window. The user approves first.',
     parameters: { type: 'object', properties: {} },
@@ -494,6 +539,8 @@ export const CHANGES_FILES = new Set(['write_file', 'edit_file', 'save_memory', 
 export const PERMISSION_TOOLS = new Set([
   ...CHANGES_FILES,
   'run_command',
+  'terminal_start',
+  'terminal_write',
   'web_fetch',
   'delegate',
   'orchestrate',
@@ -539,6 +586,8 @@ export interface RunToolDeps {
   desktop?: DesktopDriver
   /** Embeddings for semantic_search, when the provider offers them. */
   embed?: Embedder
+  /** Live terminal sessions for terminal_* tools, when wired. */
+  terminals?: TerminalSessions
 }
 
 export async function runTool(
@@ -588,6 +637,53 @@ export async function runTool(
     return { result: `Plan updated.\n${lines.join('\n')}` }
   }
 
+  if (name === 'terminal_start') {
+    const terminals = deps?.terminals
+    if (!terminals) throw new ChatError('Terminal sessions are not available in this chat.')
+    const given = typeof input.name === 'string' ? input.name.trim() : ''
+    const info = terminals.start(given || undefined, workspace.root)
+    const command = typeof input.command === 'string' ? input.command.trim() : ''
+    if (command) terminals.write(info.name, command)
+    const others = terminals.names().filter((entry) => entry !== info.name)
+    const lines = [
+      `Terminal “${info.name}” ${info.running ? 'started' : 'is not running'} (${info.shell}).`,
+      command ? `Sent: ${command}` : '',
+      others.length ? `Other sessions: ${others.join(', ')}.` : '',
+      'Use terminal_read to see what it prints.',
+    ]
+    return { result: lines.filter(Boolean).join('\n') }
+  }
+  if (name === 'terminal_write') {
+    const terminals = deps?.terminals
+    if (!terminals) throw new ChatError('Terminal sessions are not available in this chat.')
+    const name = typeof input.name === 'string' ? input.name.trim() : ''
+    const text = typeof input.input === 'string' ? input.input : ''
+    if (!name) throw new ChatError('terminal_write needs a “name”.')
+    if (!text) throw new ChatError('terminal_write needs “input” to send.')
+    terminals.write(name, text)
+    return { result: `Sent to “${name}”: ${text.split('\n')[0].slice(0, 120)}` }
+  }
+  if (name === 'terminal_read') {
+    const terminals = deps?.terminals
+    if (!terminals) throw new ChatError('Terminal sessions are not available in this chat.')
+    const name = typeof input.name === 'string' ? input.name.trim() : ''
+    if (!name) throw new ChatError('terminal_read needs a “name”.')
+    const { output, running, exitCode } = terminals.read(name)
+    const lines = [output.trim() ? output : '(nothing new printed)']
+    if (!running) lines.push(`(terminal “${name}” has ended, exit code ${exitCode ?? 'unknown'})`)
+    return { result: lines.join('\n') }
+  }
+  if (name === 'terminal_kill') {
+    const terminals = deps?.terminals
+    if (!terminals) throw new ChatError('Terminal sessions are not available in this chat.')
+    const name = typeof input.name === 'string' ? input.name.trim() : ''
+    if (!name) throw new ChatError('terminal_kill needs a “name”.')
+    if (!terminals.names().includes(name)) {
+      throw new ChatError(`No terminal named “${name}”. Sessions: ${terminals.names().join(', ') || '(none)'}.`)
+    }
+    terminals.kill(name)
+    return { result: `Terminal “${name}” closed.` }
+  }
   if (name === 'run_command') {
     const command = need(input.command, 'command')
     return { result: await runCommand(workspace, command, timeoutOf(input.timeout_s), signal, onOutput) }

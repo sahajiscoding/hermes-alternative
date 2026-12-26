@@ -95,29 +95,38 @@ export async function daemonWorktreeDiff(info: DaemonWorktreeInfo): Promise<stri
 }
 
 /** Merges the daemon branch into the original folder's current branch. */
-export async function mergeDaemonWorktree(info: DaemonWorktreeInfo): Promise<string> {
+/** Commits whatever the daemon left uncommitted in its worktree. True when it committed. */
+export async function commitDaemonWorktree(info: DaemonWorktreeInfo): Promise<boolean> {
   try {
     // The daemon may not have committed: sweep its working tree into the branch first.
     await git(info.path, ['add', '-A']).catch(() => undefined)
     const pending = (await git(info.path, ['status', '--porcelain'])).trim()
-    if (pending) {
-      const message = 'Hermes daemon changes'
-      try {
-        await git(info.path, ['-c', 'commit.gpgsign=false', 'commit', '-qm', message])
-      } catch {
-        await git(info.path, [
-          '-c',
-          'commit.gpgsign=false',
-          '-c',
-          'user.name=Hermes',
-          '-c',
-          'user.email=hermes@localhost',
-          'commit',
-          '-qm',
-          message,
-        ])
-      }
+    if (!pending) return false
+    const message = 'Hermes daemon changes'
+    try {
+      await git(info.path, ['-c', 'commit.gpgsign=false', 'commit', '-qm', message])
+    } catch {
+      await git(info.path, [
+        '-c',
+        'commit.gpgsign=false',
+        '-c',
+        'user.name=Hermes',
+        '-c',
+        'user.email=hermes@localhost',
+        'commit',
+        '-qm',
+        message,
+      ])
     }
+    return true
+  } catch (error) {
+    throw gitError(error)
+  }
+}
+
+export async function mergeDaemonWorktree(info: DaemonWorktreeInfo): Promise<string> {
+  try {
+    await commitDaemonWorktree(info)
     const current = (await git(info.root, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim()
     const out = await git(info.root, ['merge', '--no-ff', '-m', `Hermes daemon: ${info.branch}`, info.branch])
     await removeDaemonWorktree(info)
@@ -144,4 +153,45 @@ export async function removeDaemonWorktree(info: DaemonWorktreeInfo): Promise<vo
   } catch {
     // Branch may already be merged/deleted. Fine.
   }
+}
+
+/** Pushes the daemon branch to origin and sets its upstream. */
+export async function pushDaemonBranch(info: DaemonWorktreeInfo): Promise<void> {
+  try {
+    await git(info.path, ['push', '-u', 'origin', info.branch])
+  } catch (error) {
+    throw gitError(error)
+  }
+}
+
+/** Opens a GitHub pull request for the daemon branch via the gh CLI. Resolves with its URL. */
+export async function openDaemonPullRequest(info: DaemonWorktreeInfo, goal: string): Promise<string> {
+  const stat = (await git(info.path, ['diff', '--stat', `${info.base}...HEAD`])).trim()
+  const title = `Hermes daemon: ${goal}`.slice(0, 200)
+  const body = [
+    'Opened by Hermes from a daemon worktree.',
+    '',
+    `Goal: ${goal}`,
+    '',
+    stat ? `Changes:\n\n\`\`\`\n${stat}\n\`\`\`` : 'No committed changes on the branch yet.',
+  ].join('\n')
+  let url: string
+  try {
+    const { stdout } = await execFileAsync(
+      'gh',
+      ['pr', 'create', '--title', title, '--body', body, '--head', info.branch],
+      { cwd: info.path, encoding: 'utf8' },
+    )
+    url = stdout
+  } catch (error) {
+    const code = (error as { code?: string })?.code
+    if (code === 'ENOENT') {
+      throw new ChatError(
+        'The GitHub CLI (gh) was not found. Install it from cli.github.com, run `gh auth login`, then try again.',
+      )
+    }
+    throw gitError(error)
+  }
+  const lines = url.trim().split('\n').filter(Boolean)
+  return lines.at(-1) ?? url.trim()
 }

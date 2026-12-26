@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { Tabs } from 'radix-ui'
-import { Activity, Clock, MessageSquareText, RefreshCw, Server, SlidersHorizontal, Smartphone, type LucideIcon } from 'lucide-react'
+import { Activity, Brain, Clock, FolderKanban, MessageSquareText, RefreshCw, Server, SlidersHorizontal, Smartphone, type LucideIcon } from 'lucide-react'
 import type { AppState, DesktopApi, PhoneState, ProviderId, UpdateState } from '../../shared/types'
 import { cn } from '../lib/utils'
 import { Modal } from '../ui'
@@ -11,8 +11,19 @@ import { ToolsPanel } from './mcp-section'
 import { TasksPanel } from './tasks-section'
 import { UpdatesPanel } from './updates-panel'
 import { UsagePanel } from './usage-panel'
+import { MemoryPanel } from './memory-panel'
+import { ProjectsPanel } from './projects-panel'
 
-export type Section = 'models' | 'general' | 'phone' | 'tools' | 'tasks' | 'usage' | 'updates'
+export type Section =
+  | 'models'
+  | 'general'
+  | 'phone'
+  | 'tools'
+  | 'tasks'
+  | 'usage'
+  | 'memory'
+  | 'projects'
+  | 'updates'
 
 export type DesktopState = AppState & { update: UpdateState; phone: PhoneState }
 
@@ -23,6 +34,8 @@ const SECTIONS: [Section, string, LucideIcon][] = [
   ['tools', 'Tools', Server],
   ['tasks', 'Tasks', Clock],
   ['usage', 'Usage', Activity],
+  ['memory', 'Memory', Brain],
+  ['projects', 'Projects', FolderKanban],
   ['updates', 'Updates', RefreshCw],
 ]
 
@@ -47,6 +60,10 @@ export function SettingsDialog({ desktop, app, section, onSection, connecting, o
     tools: <ToolsPanel desktop={desktop} settings={app.settings} />,
     tasks: <TasksPanel desktop={desktop} settings={app.settings} providers={app.providers} onOpenChat={onOpenChat} />,
     usage: <UsagePanel desktop={desktop} onOpenChat={onOpenChat} />,
+    memory: <MemoryPanel desktop={desktop} settings={app.settings} />,
+    projects: (
+      <ProjectsPanel desktop={desktop} settings={app.settings} providers={app.providers} conversations={app.conversations} />
+    ),
     updates: <UpdatesPanel desktop={desktop} update={app.update} automatic={app.settings.autoCheckUpdates} />,
   }
   return (
