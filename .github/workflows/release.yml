@@ -18,8 +18,12 @@ env:
 
 jobs:
   release:
-    runs-on: windows-latest
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -38,29 +42,56 @@ jobs:
           npm version "${TAG#v}" --no-git-tag-version --allow-same-version
 
       - run: npm run build
-      - run: npm test
-      - name: Start the real app
+      # The full test + installed-app checks run on Windows (the primary platform);
+      # the other legs prove the app builds and packages on macOS/Linux.
+      - if: matrix.os == 'windows-latest'
+        run: npm test
+      - if: matrix.os == 'windows-latest'
+        name: Start the real app
         run: npm run test:electron
-      - name: Package the installer and the portable app
-        run: npx electron-builder --win --publish=never
+      - name: Package for ${{ matrix.os }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows) npx electron-builder --win --publish=never ;;
+            macOS) npx electron-builder --mac --publish=never ;;
+            Linux) npx electron-builder --linux --publish=never ;;
+          esac
 
-      # Installed copies download latest.yml to find out what to install. Without it they can't update.
+      # Installed copies download latest*.yml to find out what to install. Without it they can't update.
       - name: Check the files the updater needs
         run: |
           cd dist-pack
           ls -l
           version="${TAG#v}"
-          for file in latest.yml "Hermes-Alternative-Setup-$version.exe" "Hermes-Alternative-Setup-$version.exe.blockmap" "Hermes-Alternative-Portable-$version.exe"; do
-            [ -f "$file" ] || { echo "::error::$file is missing"; exit 1; }
-          done
-          grep -q "^version: $version" latest.yml
-          grep -q "Hermes-Alternative-Setup-$version.exe" latest.yml
+          case "$RUNNER_OS" in
+            Windows)
+              for file in latest.yml "Hermes-Alternative-Setup-$version.exe" "Hermes-Alternative-Setup-$version.exe.blockmap" "Hermes-Alternative-Portable-$version.exe"; do
+                [ -f "$file" ] || { echo "::error::$file is missing"; exit 1; }
+              done
+              grep -q "^version: $version" latest.yml
+              grep -q "Hermes-Alternative-Setup-$version.exe" latest.yml
+              ;;
+            macOS)
+              for file in latest-mac.yml; do
+                [ -f "$file" ] || { echo "::error::$file is missing"; exit 1; }
+              done
+              ls "Hermes-Alternative-$version"-*.dmg >/dev/null 2>&1 || { echo "::error::no .dmg found"; exit 1; }
+              grep -q "^version: $version" latest-mac.yml
+              ;;
+            Linux)
+              [ -f latest-linux.yml ] || { echo "::error::latest-linux.yml is missing"; exit 1; }
+              ls "Hermes-Alternative-$version"-*.AppImage >/dev/null 2>&1 || { echo "::error::no .AppImage found"; exit 1; }
+              grep -q "^version: $version" latest-linux.yml
+              ;;
+          esac
 
-      - name: Install the app and start the installed copy
+      - if: matrix.os == 'windows-latest'
+        name: Install the app and start the installed copy
         shell: pwsh
         run: ./test/installer.ps1
 
-      - uses: softprops/action-gh-release@v2
+      - if: matrix.os == 'windows-latest'
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
@@ -72,3 +103,25 @@ jobs:
             dist-pack/Hermes-Alternative-Setup-*.exe
             dist-pack/Hermes-Alternative-Setup-*.exe.blockmap
             dist-pack/Hermes-Alternative-Portable-*.exe
+      - if: matrix.os == 'macos-latest'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: Hermes Alternative ${{ env.TAG }}
+          fail_on_unmatched_files: true
+          files: |
+            dist-pack/latest-mac.yml
+            dist-pack/Hermes-Alternative-*.dmg
+            dist-pack/*.blockmap
+      - if: matrix.os == 'ubuntu-latest'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: Hermes Alternative ${{ env.TAG }}
+          fail_on_unmatched_files: true
+          files: |
+            dist-pack/latest-linux.yml
+            dist-pack/Hermes-Alternative-*.AppImage
+            dist-pack/*.blockmap

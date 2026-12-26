@@ -1,6 +1,6 @@
 {
   "name": "hermes-alternative",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Desktop AI chat for Windows. Bring your own API keys or run local models.",
   "author": "sahajiscoding",
   "main": "dist-electron/main/main.js",
@@ -102,8 +102,35 @@
       {
         "from": "resources/icon.ico",
         "to": "icon.ico"
+      },
+      {
+        "from": "resources/icon.png",
+        "to": "icon.png"
       }
-    ]
+    ],
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "resources/icon.icns",
+      "category": "public.app-category.productivity",
+      "artifactName": "Hermes-Alternative-${version}-${arch}.${ext}",
+      "identity": null
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "icon": "resources/icon.png",
+      "category": "Utility",
+      "artifactName": "Hermes-Alternative-${version}-${arch}.${ext}"
+    }
   },
   "overrides": {
     "electron-updater": {

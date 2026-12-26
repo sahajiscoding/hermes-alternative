@@ -1,7 +1,7 @@
 import { useState, useRef, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { FileText, FileDown, Globe, Pencil, Pin, PinOff, Tags, Trash2 } from 'lucide-react'
-import type { ConversationSummary } from '../../shared/types'
+import { Check, FileText, FileDown, FolderKanban, Globe, Pencil, Pin, PinOff, Tags, Trash2, Wallet } from 'lucide-react'
+import type { ConversationSummary, Project } from '../../shared/types'
 import { cn } from '../lib/utils'
 import { Button, MenuItem, Modal, fieldClass, popupClass } from '../ui'
 
@@ -13,6 +13,12 @@ export interface ChatActions {
   /** Exports one chat as Markdown or a web page. Absent on phones for PDF only. */
   onExport?: (id: string, format: 'md' | 'html') => void
   onExportPdf?: (id: string) => void
+  /** Projects a chat can join; enables the Project menu item. */
+  projects?: Project[]
+  /** Moves a chat into a project (or out, with null). */
+  onProject?: (id: string, projectId: string | null) => void
+  /** Opens the chat-budget editor for a chat. */
+  onBudget?: (id: string) => void
 }
 
 /** Rename, pin and delete. `children` is the button that opens it. */
@@ -23,6 +29,7 @@ export function ChatMenu({ chat, actions, onStartRename, children }: {
   children: ReactNode
 }) {
   const [tagsOpen, setTagsOpen] = useState(false)
+  const [projectOpen, setProjectOpen] = useState(false)
   return (
     <>
     <DropdownMenu.Root>
@@ -39,6 +46,16 @@ export function ChatMenu({ chat, actions, onStartRename, children }: {
           <MenuItem onSelect={() => setTagsOpen(true)}>
             <Tags /> Tags…
           </MenuItem>
+          {actions.onProject && (
+            <MenuItem onSelect={() => setProjectOpen(true)}>
+              <FolderKanban /> Project…
+            </MenuItem>
+          )}
+          {actions.onBudget && (
+            <MenuItem onSelect={() => actions.onBudget?.(chat.id)}>
+              <Wallet /> Chat budget…
+            </MenuItem>
+          )}
           {actions.onExport && (
             <MenuItem onSelect={() => actions.onExport?.(chat.id, 'md')}>
               <FileText /> Export Markdown
@@ -61,7 +78,66 @@ export function ChatMenu({ chat, actions, onStartRename, children }: {
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
     <TagsModal chat={chat} open={tagsOpen} onClose={() => setTagsOpen(false)} onSave={(tags) => actions.onTags(chat.id, tags)} />
+    {actions.onProject && (
+      <ProjectModal
+        chat={chat}
+        projects={actions.projects ?? []}
+        open={projectOpen}
+        onClose={() => setProjectOpen(false)}
+        onSave={(projectId) => actions.onProject?.(chat.id, projectId)}
+      />
+    )}
     </>
+  )
+}
+
+/** Pick which project (if any) a chat belongs to. */
+function ProjectModal({ chat, projects, open, onClose, onSave }: {
+  chat: ConversationSummary
+  projects: Project[]
+  open: boolean
+  onClose: () => void
+  onSave: (projectId: string | null) => void
+}) {
+  const choose = (projectId: string | null) => {
+    onSave(projectId)
+    onClose()
+  }
+  const row = (active: boolean, label: string, detail?: string, onClick?: () => void) => (
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-hover"
+    >
+      <span className="w-4 shrink-0 text-blue">{active && <Check className="size-4" />}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{label}</span>
+        {detail && <span className="block truncate text-xs text-muted">{detail}</span>}
+      </span>
+    </button>
+  )
+  return (
+    <Modal
+      title="Chat project"
+      description={`Projects group chats and carry defaults (folder, instructions). “${chat.title}” currently belongs to ${
+        projects.find((project) => project.id === chat.projectId)?.name ?? 'no project'
+      }.`}
+      open={open}
+      onClose={onClose}
+      className="max-w-md"
+    >
+      <div className="mt-3 space-y-0.5">
+        {row(!chat.projectId, 'No project', undefined, () => choose(null))}
+        {projects.map((project) =>
+          row(project.id === chat.projectId, project.name, project.folder ?? undefined, () => choose(project.id)),
+        )}
+        {projects.length === 0 && (
+          <p className="px-2.5 py-2 text-sm text-muted">
+            No projects yet — create one under Settings → Projects, then move chats into it here.
+          </p>
+        )}
+      </div>
+    </Modal>
   )
 }
 

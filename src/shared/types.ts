@@ -225,6 +225,54 @@ export interface DaemonState {
   worktree?: DaemonWorktree
 }
 
+/** The test-and-fix loop: run a command, fix the failures, repeat until it passes. */
+export interface FixLoopState {
+  command: string
+  /** Continuation rounds started so far. */
+  rounds: number
+  maxRounds: number
+  active: boolean
+  /** Estimated USD spent on fix-loop rounds so far. */
+  spentUsd?: number
+}
+
+/** One durable fact Hermes has learned about the user (long-term memory). */
+export interface MemoryEntry {
+  id: string
+  text: string
+  createdAt: number
+}
+
+/** A named bundle of defaults (folder, model, instructions) chats can belong to. */
+export interface Project {
+  id: string
+  name: string
+  folder: string | null
+  model: ModelRef | null
+  instructions: string
+  createdAt: number
+}
+
+/** A reusable prompt with {{slots}} the user fills in when launching it. */
+export interface PromptTemplate {
+  id: string
+  name: string
+  prompt: string
+}
+
+/** How much an agent may do inside one folder. */
+export type FolderProfile = 'readonly' | 'normal' | 'full'
+
+/** One full-text hit across every chat's messages. */
+export interface MessageSearchHit {
+  conversationId: string
+  title: string
+  messageId: string
+  role: 'user' | 'assistant'
+  snippet: string
+  at: number
+}
+
 export interface ConversationSummary {
   id: string
   title: string
@@ -232,6 +280,8 @@ export interface ConversationSummary {
   daemon?: DaemonState
   /** User labels for finding chats again ("work", "trips"). */
   tags?: string[]
+  /** Project this chat is grouped under, when any. */
+  projectId?: string
   createdAt: number
   updatedAt: number
   /** True while a reply is streaming. */
@@ -260,6 +310,10 @@ export interface Conversation extends ConversationSummary {
   compactedCount?: number
   /** Folder on this PC the model may read and change. Null when it’s a plain chat. */
   workspace?: string | null
+  /** The test-and-fix loop, while it is running. */
+  fixLoop?: FixLoopState
+  /** Estimated USD ceiling for this chat. New replies stop once it is spent. */
+  budgetUsd?: number
 }
 
 export interface Settings {
@@ -309,6 +363,24 @@ export interface Settings {
   webSearchProvider?: SearchProvider
   /** True when a web search key is saved. The key itself is never in Settings. */
   webSearchKeyReady?: boolean
+  /** Durable facts about the user, carried into every chat's system prompt. */
+  memory?: MemoryEntry[]
+  /** Learn memory automatically after replies. On unless turned off. */
+  memoryAutoLearn?: boolean
+  /** Named projects chats can belong to. */
+  projects?: Project[]
+  /** Reusable prompts with {{slots}}, offered in the composer. */
+  promptTemplates?: PromptTemplate[]
+  /** Per-folder agent permission presets, keyed by absolute folder path. */
+  folderProfiles?: Record<string, FolderProfile>
+  /** Redact likely secrets (keys, tokens, passwords) from tool results and exports. On unless turned off. */
+  redactSecrets?: boolean
+  /** Estimated USD over the last 30 days that triggers spend alerts, when set. */
+  monthlyBudgetUsd?: number
+  /** Spend-alert levels already fired this month ("2026-12:80"), so each fires once. */
+  spendAlertsFired?: string[]
+  /** Global hotkey that starts a screen snip. Electron accelerator syntax. */
+  snipHotkey?: string
 }
 
 export interface UpdateState {
@@ -362,6 +434,8 @@ export type AppEvent =
   | { type: 'settings'; settings: Settings }
   | { type: 'update'; update: UpdateState }
   | { type: 'phone'; phone: PhoneState }
+  /** A snip finished: open this chat (the screenshot is already inside). */
+  | { type: 'openConversation'; id: string }
 
 /** How the next reply should be written. */
 export interface ReplyOptions {
@@ -378,6 +452,8 @@ export interface SendInput extends ReplyOptions {
   plan?: boolean
   /** Folder a newly started chat may work in. Ignored when replying to an existing one. */
   workspace?: string | null
+  /** Project a newly started chat belongs to. Ignored when replying to an existing one. */
+  projectId?: string
 }
 
 /** Calls available to both the desktop window and paired phones. */
@@ -404,6 +480,12 @@ export interface ChatApi {
   forkConversation(conversationId: string, messageId: string): Promise<string>
   /** Starts (or stops, with null) the background daemon agent on a chat. */
   setDaemon(conversationId: string, goal: string | null, useWorktree?: boolean): Promise<void>
+  /** Full-text search across every chat's messages, with snippets. */
+  searchAllMessages(query: string): Promise<MessageSearchHit[]>
+  /** Moves a chat into a project (or out, with null), applying the project's folder. */
+  setProject(conversationId: string, projectId: string | null): Promise<void>
+  /** Caps this chat's estimated spend; null removes the cap. */
+  setChatBudget(conversationId: string, usd: number | null): Promise<void>
   setConversationTags(conversationId: string, tags: string[]): Promise<void>
 }
 
@@ -445,6 +527,27 @@ export interface DesktopApi {
   mergeDaemonWorktree(conversationId: string): Promise<void>
   /** Throws the daemon's worktree changes away and cleans up. */
   discardDaemonWorktree(conversationId: string): Promise<void>
+  /** Adds one memory fact by hand. */
+  addMemory(text: string): Promise<void>
+  /** Forgets one memory fact. */
+  deleteMemory(id: string): Promise<void>
+  /** Forgets everything Hermes remembers. */
+  clearMemory(): Promise<void>
+  /** Creates or updates a project. Resolves with the full list. */
+  saveProject(project: Project): Promise<Project[]>
+  /** Deletes a project; its chats stay, ungrouped. Resolves with the full list. */
+  deleteProject(id: string): Promise<Project[]>
+  /** Starts the test-and-fix loop on a chat: run a command, fix failures, repeat until it passes. */
+  startFixLoop(conversationId: string, command: string): Promise<void>
+  /** Stops the test-and-fix loop after the current reply. */
+  stopFixLoop(conversationId: string): Promise<void>
+  /** Pushes the daemon branch and opens a GitHub pull request. Resolves with the PR URL. */
+  openDaemonPr(conversationId: string): Promise<string>
+  /**
+   * Crops the primary screen to `rect` (CSS pixels), starts a chat with the
+   * screenshot attached, and resolves with its id. A null rect cancels.
+   */
+  finishSnip(rect: { x: number; y: number; width: number; height: number } | null): Promise<string | null>
   /**
    * Saves files out of a plain reply into a folder the user just picked —
    * the no-folder path: the chat builds, then asks where it belongs.
@@ -492,6 +595,9 @@ export const CHAT_METHODS = [
   'forkConversation',
   'setConversationTags',
   'setDaemon',
+  'searchAllMessages',
+  'setProject',
+  'setChatBudget',
 ] as const satisfies readonly (keyof ChatApi)[]
 
 export const DESKTOP_METHODS = [
@@ -530,6 +636,15 @@ export const DESKTOP_METHODS = [
   'daemonWorktreeDiff',
   'mergeDaemonWorktree',
   'discardDaemonWorktree',
+  'addMemory',
+  'deleteMemory',
+  'clearMemory',
+  'saveProject',
+  'deleteProject',
+  'startFixLoop',
+  'stopFixLoop',
+  'openDaemonPr',
+  'finishSnip',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

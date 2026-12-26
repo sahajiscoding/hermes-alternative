@@ -1,3 +1,4 @@
+import { redactSecrets } from './secrets.js'
 import type { Conversation } from './types.js'
 
 /**
@@ -6,7 +7,7 @@ import type { Conversation } from './types.js'
  * tokens when the provider shared the numbers. Thinking is left out — it is
  * not the conversation, and it can be long.
  */
-export function conversationToMarkdown(conversation: Conversation): string {
+export function conversationToMarkdown(conversation: Conversation, redact = false): string {
   const lines: string[] = [`# ${conversation.title || 'Untitled chat'}`, '']
   const meta = [`${new Date(conversation.createdAt).toLocaleString()}`]
   if (conversation.plan) meta.push('plan mode (read-only)')
@@ -40,7 +41,8 @@ export function conversationToMarkdown(conversation: Conversation): string {
       if (parts.length) lines.push(`_Tokens: ${parts.join(' · ')}_`, '')
     }
   }
-  return `${lines.join('\n').trim()}\n`
+  const text = `${lines.join('\n').trim()}\n`
+  return redact ? redactSecrets(text) : text
 }
 
 function oneLine(text: string): string {
@@ -53,8 +55,8 @@ function oneLine(text: string): string {
  * (headings, code fences, lists, paragraphs); inline formatting inside a
  * paragraph is left as-is rather than half-parsed.
  */
-export function conversationToHtml(conversation: Conversation): string {
-  const body = conversationToMarkdown(conversation)
+export function conversationToHtml(conversation: Conversation, redact = false): string {
+  const body = conversationToMarkdown(conversation, redact)
     .split('\n')
     .map((line) => {
       const trimmed = line.trim()

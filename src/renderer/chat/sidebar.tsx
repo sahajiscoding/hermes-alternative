@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode, type RefObject } from 'react'
 import { Ellipsis, Search, SquarePen, X } from 'lucide-react'
-import type { ConversationSummary } from '../../shared/types'
+import type { ConversationSummary, Project } from '../../shared/types'
 import icon from '../assets/icon.svg'
 import type { Client } from '../client'
 import { cn } from '../lib/utils'
@@ -18,13 +18,16 @@ interface Props {
   onClose: () => void
   run: (action: Promise<unknown>) => Promise<boolean>
   footer: ReactNode
+  /** Projects chats can belong to; enables the project filter chips. */
+  projects?: Project[]
 }
 
-export function Sidebar({ client, conversations, openId, search, actions, onOpen, onNew, onClose, run, footer }: Props) {
+export function Sidebar({ client, conversations, openId, search, actions, onOpen, onNew, onClose, run, footer, projects = [] }: Props) {
   const [query, setQuery] = useState('')
   const [found, setFound] = useState<Set<string> | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
   const [tagFilter, setTagFilter] = useState<string | null>(null)
+  const [projectFilter, setProjectFilter] = useState<string | null>(null)
 
   useEffect(() => {
     if (!query.trim()) return setFound(null)
@@ -44,7 +47,8 @@ export function Sidebar({ client, conversations, openId, search, actions, onOpen
 
   const allTags = [...new Set(conversations.flatMap((chat) => chat.tags ?? []))].sort()
   const visible = (found ? conversations.filter(({ id }) => found.has(id)) : conversations).filter(
-    (chat) => !tagFilter || chat.tags?.includes(tagFilter),
+    (chat) =>
+      (!tagFilter || chat.tags?.includes(tagFilter)) && (!projectFilter || chat.projectId === projectFilter),
   )
 
   return (
@@ -86,6 +90,25 @@ export function Sidebar({ client, conversations, openId, search, actions, onOpen
         </label>
       </div>
 
+      {projects.length > 0 && (
+        <div className="flex flex-wrap gap-1 px-3 pt-1 pb-2" aria-label="Filter by project">
+          {projects.map((project) => (
+            <button
+              key={project.id}
+              type="button"
+              aria-pressed={projectFilter === project.id}
+              onClick={() => setProjectFilter((current) => (current === project.id ? null : project.id))}
+              className={cn(
+                'rounded-full border px-2 py-0.5 text-xs transition-colors',
+                projectFilter === project.id ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
+              )}
+            >
+              {project.name}
+            </button>
+          ))}
+        </div>
+      )}
+
       {allTags.length > 0 && (
         <div className="flex flex-wrap gap-1 px-3 pt-1 pb-2" aria-label="Filter by tag">
           {allTags.map((tag) => (
@@ -125,6 +148,7 @@ export function Sidebar({ client, conversations, openId, search, actions, onOpen
                       chat={chat}
                       open={chat.id === openId}
                       actions={actions}
+                      projectName={projects.find((project) => project.id === chat.projectId)?.name}
                       onOpen={() => onOpen(chat.id)}
                       onStartRename={() => setRenaming(chat.id)}
                     />
@@ -144,10 +168,11 @@ export function Sidebar({ client, conversations, openId, search, actions, onOpen
   )
 }
 
-function Row({ chat, open, actions, onOpen, onStartRename }: {
+function Row({ chat, open, actions, projectName, onOpen, onStartRename }: {
   chat: ConversationSummary
   open: boolean
   actions: ChatActions
+  projectName?: string
   onOpen: () => void
   onStartRename: () => void
 }) {
@@ -161,8 +186,10 @@ function Row({ chat, open, actions, onOpen, onStartRename }: {
         className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-left text-sm pointer-coarse:py-2.5 pointer-coarse:text-base"
       >
         <span className={cn('block truncate', open ? 'text-ink' : 'text-ink/80')}>{chat.title}</span>
-        {chat.tags && chat.tags.length > 0 && (
-          <span className="block truncate text-[11px] text-muted">{chat.tags.join(' · ')}</span>
+        {(projectName || (chat.tags && chat.tags.length > 0)) && (
+          <span className="block truncate text-[11px] text-muted">
+            {[projectName, ...(chat.tags ?? [])].filter(Boolean).join(' · ')}
+          </span>
         )}
       </button>
       {chat.busy && <Stripe className="mx-1 w-5 shrink-0 rounded-full" />}

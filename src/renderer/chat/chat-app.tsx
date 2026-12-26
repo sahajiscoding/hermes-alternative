@@ -1,14 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { conversationToHtml, conversationToMarkdown } from '../../shared/export-chat'
 import { flushSync } from 'react-dom'
-import { Settings as SettingsIcon } from 'lucide-react'
-import type { Attachment, ChatMode, ConversationSummary, ModelRef, ProviderId } from '../../shared/types'
+import { FlaskConical, LayoutTemplate, PanelRight, Settings as SettingsIcon, X } from 'lucide-react'
+import type {
+  Attachment,
+  ChatMode,
+  Conversation,
+  ConversationSummary,
+  MessageSearchHit,
+  ModelRef,
+  PromptTemplate,
+  ProviderId,
+  ProviderState,
+} from '../../shared/types'
 import type { Client } from '../client'
 import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
 import { SettingsDialog, type Section } from '../settings/settings-dialog'
-import { Button, Confirm, Modal, Problem } from '../ui'
-import { formatCost } from '../../shared/pricing'
+import { Button, Confirm, Modal, Problem, fieldClass } from '../ui'
+import { estimateCost, formatCost } from '../../shared/pricing'
 import type { ChatActions } from './chat-menu'
 import { Composer, type SlashCommand } from './composer'
 import { ModelPicker } from './model-picker'
@@ -54,6 +64,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
 
   const onError = useCallback((error: unknown) => setProblem(error instanceof Error ? error.message : String(error)), [])
   const { app, conversations, load } = useAppState(client, online, openId, onError)
+  const redactSecretsEnabled = app?.settings.redactSecrets !== false
 
   /** Runs a call, shows its error if it fails, and says whether it worked. */
   const run = useCallback(
@@ -95,10 +106,13 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       onTags: (id, tags) => void run(client.setConversationTags(id, tags)),
       onExport: (id, format) => exportChatById(id, format),
       onExportPdf: client.desktop ? (id) => exportPdfById(id) : undefined,
+      onProject: (id, projectId) => void run(client.setProject(id, projectId)),
+      onBudget: (id) => openBudgetFor(id),
+      projects: app?.settings.projects ?? [],
     }),
-    // exportChatById/exportPdfById are defined below with useCallback; the
+    // exportChatById/exportPdfById/openBudgetFor are defined below with useCallback; the
     // closures only run on click, after they exist.
-    [client, run],
+    [client, run, app?.settings.projects],
   )
 
   useEffect(() => {
@@ -154,6 +168,20 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const [daemonGoal, setDaemonGoal] = useState('')
   const [daemonWorktree, setDaemonWorktree] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [splitId, setSplitId] = useState<string | null>(null)
+  const [composerTick, setComposerTick] = useState(0)
+  const [pendingProjectId, setPendingProjectId] = useState<string | null>(null)
+  const [fixOpen, setFixOpen] = useState(false)
+  const [fixCommand, setFixCommand] = useState('npm test')
+  const [templateOpen, setTemplateOpen] = useState(false)
+  const [templateTarget, setTemplateTarget] = useState<PromptTemplate | null>(null)
+  const [slotValues, setSlotValues] = useState<Record<string, string>>({})
+  const [budgetFor, setBudgetFor] = useState<string | null>(null)
+  const [budgetText, setBudgetText] = useState('')
+  const [budgetSpent, setBudgetSpent] = useState<number | null>(null)
+  const [budgetCurrent, setBudgetCurrent] = useState<number | null>(null)
+  const [paletteQuery, setPaletteQuery] = useState('')
+  const [paletteHits, setPaletteHits] = useState<MessageSearchHit[]>([])
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -164,6 +192,37 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+  // A snip finished in the main process: open the chat it created.
+  useEffect(
+    () =>
+      client.subscribe((event) => {
+        if (event.type === 'openConversation') open(event.id)
+      }),
+    [client, open],
+  )
+  // Ctrl+K also searches inside every message, not just titles.
+  useEffect(() => {
+    const query = paletteQuery.trim()
+    if (query.length < 2) {
+      setPaletteHits([])
+      return
+    }
+    let current = true
+    const timer = setTimeout(() => {
+      void client.searchAllMessages(query).then(
+        (hits) => {
+          if (current) setPaletteHits(hits)
+        },
+        () => {
+          if (current) setPaletteHits([])
+        },
+      )
+    }, 250)
+    return () => {
+      current = false
+      clearTimeout(timer)
+    }
+  }, [client, paletteQuery])
   const [wtDiff, setWtDiff] = useState<string | null>(null)
   const toggleDaemon = useCallback(() => {
     if (!openId) {
@@ -206,6 +265,52 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const discardWorktree = useCallback(() => {
     if (openId && client.desktop) void run(client.desktop.discardDaemonWorktree(openId))
   }, [client, openId, run])
+  const openPr = useCallback(() => {
+    if (!openId || !client.desktop) return
+    void run(
+      (async () => {
+        const url = await client.desktop!.openDaemonPr(openId)
+        try {
+          await navigator.clipboard.writeText(url)
+        } catch {
+          // The copied link is a courtesy; the PR is open either way.
+        }
+        window.open(url, '_blank')
+      })(),
+    )
+  }, [client, openId, run])
+  const openBudgetFor = useCallback(
+    (id: string) => {
+      setBudgetFor(id)
+      setBudgetText('')
+      setBudgetSpent(null)
+      setBudgetCurrent(null)
+      void client.getConversation(id).then(
+        (conv) => {
+          if (!conv) return
+          setBudgetText(conv.budgetUsd ? String(conv.budgetUsd) : '')
+          setBudgetCurrent(conv.budgetUsd ?? null)
+          setBudgetSpent(
+            conv.messages.reduce(
+              (sum, entry) =>
+                sum +
+                (entry.role === 'assistant' && entry.model
+                  ? (estimateCost(entry.model, entry.usage, app?.settings.modelPricing) ?? 0)
+                  : 0),
+              0,
+            ),
+          )
+        },
+        () => {},
+      )
+    },
+    [app?.settings.modelPricing, client],
+  )
+  const saveBudget = (usd: number | null) => {
+    if (!budgetFor) return
+    void run(client.setChatBudget(budgetFor, usd))
+    setBudgetFor(null)
+  }
 
   const requireModel = useCallback((): ModelRef => {
     if (!model) throw new Error('Choose a model first.')
@@ -233,7 +338,10 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           const conv = await client.getConversation(id)
           if (!conv) throw new Error('That chat could not be opened for export.')
           const base = conv.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'
-          const content = format === 'md' ? conversationToMarkdown(conv) : conversationToHtml(conv)
+          const content =
+            format === 'md'
+              ? conversationToMarkdown(conv, redactSecretsEnabled)
+              : conversationToHtml(conv, redactSecretsEnabled)
           if (desktop) {
             await desktop.saveTextFile(`${base}.${format}`, content)
           } else {
@@ -247,7 +355,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         })(),
       )
     },
-    [client, desktop, run],
+    [client, desktop, run, redactSecretsEnabled],
   )
 
   const exportPdfById = useCallback(
@@ -258,11 +366,11 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           const conv = await client.getConversation(id)
           if (!conv) throw new Error('That chat could not be opened for export.')
           const base = conv.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'
-          await desktop.saveChatPdf(`${base}.pdf`, conversationToHtml(conv))
+          await desktop.saveChatPdf(`${base}.pdf`, conversationToHtml(conv, redactSecretsEnabled))
         })(),
       )
     },
-    [client, desktop, run],
+    [client, desktop, run, redactSecretsEnabled],
   )
   const folder = openId ? (conversation?.workspace ?? null) : app?.settings.workspace ?? null
   const onPickFolder = useCallback(
@@ -314,7 +422,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       onError(new Error('Open a chat first — there is nothing to export yet.'))
       return
     }
-    const markdown = conversationToMarkdown(conversation)
+    const markdown = conversationToMarkdown(conversation, redactSecretsEnabled)
     const name = `${conversation.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'}.md`
     void run(
       (async () => {
@@ -331,7 +439,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         }
       })(),
     )
-  }, [conversation, desktop, onError, openId, run])
+  }, [conversation, desktop, onError, openId, run, redactSecretsEnabled])
 
   const forkFrom = useCallback(
     (messageId: string) => {
@@ -480,10 +588,12 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           model: requireModel(),
           mode,
           // A brand new chat starts with the folder shown in the box beside it.
-          workspace: openId ? undefined : app.settings.workspace,
+          workspace: openId ? undefined : pendingProjectId ? undefined : app.settings.workspace,
+          projectId: openId ? undefined : (pendingProjectId ?? undefined),
         })
         // The reader may have moved on to another chat in the meantime.
         setOpenId((current) => (current === openId ? id : current))
+        if (!openId) setPendingProjectId(null)
       })(),
     )
 
@@ -707,6 +817,14 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       </button>
       <button
         type="button"
+        onClick={openPr}
+        title="Push this branch and open a GitHub pull request (the link is copied)"
+        className="shrink-0 rounded-lg border border-blue/50 px-2.5 py-1 text-xs font-medium text-blue hover:bg-blue/10"
+      >
+        Open PR
+      </button>
+      <button
+        type="button"
         onClick={mergeWorktree}
         className="shrink-0 rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-medium text-black hover:opacity-90"
       >
@@ -721,6 +839,25 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       </button>
     </div>
   ) : null
+
+  const fixLoop = conversation?.fixLoop
+  const fixBanner =
+    desktop && fixLoop?.active ? (
+      <div className="mb-2 flex items-center gap-2 rounded-xl border border-blue/40 bg-blue/5 px-3 py-2 text-sm">
+        <span className="size-2 shrink-0 animate-pulse rounded-full bg-blue" />
+        <span className="min-w-0 flex-1 truncate">
+          <span className="font-medium">Fix loop</span> — round {fixLoop.rounds} of {fixLoop.maxRounds}:{' '}
+          <code className="font-mono text-xs">{fixLoop.command}</code>
+        </span>
+        <button
+          type="button"
+          onClick={() => openId && void run(desktop.stopFixLoop(openId))}
+          className="shrink-0 rounded-lg border border-blue/50 px-2.5 py-1 text-xs font-medium text-blue hover:bg-blue/10"
+        >
+          Stop
+        </button>
+      </div>
+    ) : null
 
   const wtDiffModal = wtDiff !== null && (
     <Modal title="Daemon worktree changes" open onClose={() => setWtDiff(null)} className="max-w-3xl">
@@ -745,6 +882,48 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       run: () => void command.run(),
     })),
     { id: 'act-new', label: 'New chat', hint: 'Action', run: () => open(null) },
+    ...paletteHits.map((hit) => ({
+      id: `hit-${hit.conversationId}-${hit.messageId}`,
+      label: `${hit.title} — ${hit.snippet}`,
+      hint: hit.role === 'user' ? 'You said' : 'Hermes said',
+      run: () => open(hit.conversationId),
+    })),
+    ...(app.settings.projects ?? []).map((project) => ({
+      id: `proj-new-${project.id}`,
+      label: `New chat in ${project.name}`,
+      hint: 'Project',
+      run: () => {
+        setPendingProjectId(project.id)
+        if (project.model) setPickedModel(project.model)
+        open(null)
+      },
+    })),
+    ...(openId && desktop && folder
+      ? [
+          {
+            id: 'act-fix',
+            label: 'Fix loop — run a command until it passes',
+            hint: 'Action',
+            run: () => setFixOpen(true),
+          },
+        ]
+      : []),
+    ...(openId
+      ? [
+          {
+            id: 'act-split',
+            label: splitId ? 'Close split view' : 'Split view — a second chat beside this one',
+            hint: 'Action',
+            run: () => toggleSplit(),
+          },
+          {
+            id: 'act-budget',
+            label: 'Chat budget…',
+            hint: 'Cap estimated spend for this chat',
+            run: () => openBudgetFor(openId),
+          },
+        ]
+      : []),
     {
       id: 'act-brief',
       label: 'Morning brief',
@@ -770,16 +949,47 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     { id: 'set-tools', label: 'Settings → Tools & MCP', hint: 'Settings', run: () => setSettings('tools') },
     { id: 'set-phone', label: 'Settings → Phone', hint: 'Settings', run: () => setSettings('phone') },
     { id: 'set-updates', label: 'Settings → Updates', hint: 'Settings', run: () => setSettings('updates') },
+    { id: 'set-memory', label: 'Settings → Memory', hint: 'Settings', run: () => setSettings('memory') },
+    { id: 'set-projects', label: 'Settings → Projects', hint: 'Settings', run: () => setSettings('projects') },
   ]
   const paletteEl = paletteOpen ? (
-    <CommandPalette items={paletteActions} onClose={() => setPaletteOpen(false)} />
+    <CommandPalette
+      items={paletteActions}
+      onClose={() => {
+        setPaletteOpen(false)
+        setPaletteQuery('')
+        setPaletteHits([])
+      }}
+      onQuery={setPaletteQuery}
+    />
   ) : null
 
   const draftKey = openId ?? 'new'
+  const pillClass = (active: boolean) =>
+    cn(
+      'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:py-2',
+      active ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
+    )
+  const templates = app.settings.promptTemplates ?? []
+  const insertTemplate = (template: PromptTemplate, values: Record<string, string>) => {
+    drafts.current[draftKey] = template.prompt.replace(
+      /{{\s*([\w-]+)\s*}}/g,
+      (_match, slot: string) => values[slot]?.trim() || `{{${slot}}}`,
+    )
+    setComposerTick((tick) => tick + 1)
+  }
+  const toggleSplit = () => {
+    if (splitId) {
+      setSplitId(null)
+      return
+    }
+    const other = app.conversations.find((entry) => entry.id !== openId)
+    if (other) setSplitId(other.id)
+  }
   const voiceSupported = 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window
   const composer = (
     <Composer
-      key={draftKey}
+      key={`${draftKey}:${composerTick}`}
       envelope={!openId}
       initialText={drafts.current[draftKey] ?? ''}
       busy={conversation?.busy ?? false}
@@ -809,6 +1019,44 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       watchOn={watchOn}
       watchImage={watchImage}
       onWatchToggle={desktop ? setWatch : undefined}
+      toolbarExtra={
+        <>
+          {templates.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setTemplateOpen(true)}
+              title="Insert a prompt template"
+              className={pillClass(false)}
+            >
+              <LayoutTemplate className="size-4" />
+              <span className="max-sm:hidden">Templates</span>
+            </button>
+          )}
+          {openId && desktop && folder && (
+            <button
+              type="button"
+              onClick={() => setFixOpen(true)}
+              title="Fix loop: run a command, fix what fails, repeat until it passes"
+              className={pillClass(Boolean(conversation?.fixLoop?.active))}
+            >
+              <FlaskConical className="size-4" />
+              <span className="max-sm:hidden">Fix loop</span>
+            </button>
+          )}
+          {openId && (
+            <button
+              type="button"
+              aria-pressed={Boolean(splitId)}
+              onClick={toggleSplit}
+              title="Split view: a second chat beside this one"
+              className={pillClass(Boolean(splitId))}
+            >
+              <PanelRight className="size-4" />
+              <span className="max-sm:hidden">Split</span>
+            </button>
+          )}
+        </>
+      }
       workspacePicker={
         <WorkspacePicker
           folder={folder}
@@ -867,6 +1115,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             <Sidebar
               client={client}
               conversations={app.conversations}
+              projects={app.settings.projects ?? []}
               openId={openId}
               search={search}
               actions={actions}
@@ -898,6 +1147,23 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             </p>
           )}
 
+          {!openId && pendingProjectId && (
+            <p className="border-b border-line px-4 py-1.5 text-center text-xs text-muted">
+              New chat will belong to{' '}
+              <span className="text-ink">
+                {app.settings.projects?.find((project) => project.id === pendingProjectId)?.name}
+              </span>{' '}
+              <button
+                type="button"
+                className="text-blue hover:underline"
+                onClick={() => setPendingProjectId(null)}
+              >
+                undo
+              </button>
+            </p>
+          )}
+          <div className="flex min-h-0 flex-1">
+            <div className="flex min-w-0 flex-1 flex-col">
           {showWelcome ? (
             <Welcome
               providers={app.providers}
@@ -933,6 +1199,24 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           ) : (
             <NewChat model={model && modelName(model, app.providers)} mode={mode} composer={composer} onMode={setPickedMode} />
           )}
+            </div>
+            {splitId && openId && splitId !== openId && (
+              <SplitPane
+                key={splitId}
+                client={client}
+                conversationId={splitId}
+                conversations={app.conversations}
+                providers={app.providers}
+                showThinking={app.settings.showThinking}
+                canApprove={!!desktop || app.settings.phoneApprovals}
+                pricing={app.settings.modelPricing}
+                fallbackModel={model}
+                onSwitch={setSplitId}
+                onClose={() => setSplitId(null)}
+                run={run}
+              />
+            )}
+          </div>
 
           <div className={cn('mx-auto w-full max-w-3xl px-3 sm:px-6', openId && 'pb-[max(1rem,env(safe-area-inset-bottom))]')}>
             {problem && (
@@ -943,6 +1227,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             {openId && (
               <>
                 {daemonBanner}
+                {fixBanner}
                 {composer}
               </>
             )}
@@ -965,6 +1250,166 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
             Done
           </Button>
         </div>
+      </Modal>
+
+      <Modal
+        title="Fix loop"
+        description="Hermes runs the command, fixes what fails, and repeats until it passes (up to 10 rounds). Every command still waits for your approval unless auto-approve is on, and a chat budget can stop it."
+        open={fixOpen}
+        onClose={() => setFixOpen(false)}
+        className="max-w-md"
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            const command = fixCommand.trim()
+            if (!command || !openId || !desktop) return
+            setFixOpen(false)
+            void run(desktop.startFixLoop(openId, command))
+          }}
+        >
+          <input
+            autoFocus
+            value={fixCommand}
+            onChange={(event) => setFixCommand(event.target.value)}
+            aria-label="Command to keep passing"
+            placeholder="npm test"
+            className={fieldClass}
+          />
+          <div className="mt-4 flex justify-end gap-2">
+            <Button type="button" onClick={() => setFixOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" kind="primary" disabled={!fixCommand.trim() || Boolean(conversation?.busy)}>
+              Start fix loop
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        title="Prompt templates"
+        description="Pick one — its {{slots}} are filled in next, then the prompt lands in the message box."
+        open={templateOpen && !templateTarget}
+        onClose={() => setTemplateOpen(false)}
+        className="max-w-md"
+      >
+        <div className="mt-1 space-y-0.5">
+          {templates.map((template) => (
+            <button
+              key={template.id}
+              type="button"
+              className="w-full rounded-lg px-2.5 py-2 text-left hover:bg-hover"
+              onClick={() => {
+                if (templateSlots(template.prompt).length === 0) {
+                  insertTemplate(template, {})
+                  setTemplateOpen(false)
+                } else {
+                  setSlotValues(Object.fromEntries(templateSlots(template.prompt).map((slot) => [slot, ''])))
+                  setTemplateTarget(template)
+                }
+              }}
+            >
+              <span className="block truncate text-sm font-medium">{template.name}</span>
+              <span className="block truncate text-xs text-muted">{template.prompt}</span>
+            </button>
+          ))}
+        </div>
+      </Modal>
+
+      <Modal
+        title={templateTarget ? `Template — ${templateTarget.name}` : 'Template'}
+        open={templateTarget !== null}
+        onClose={() => setTemplateTarget(null)}
+        className="max-w-md"
+      >
+        {templateTarget && (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault()
+              insertTemplate(templateTarget, slotValues)
+              setTemplateTarget(null)
+              setTemplateOpen(false)
+            }}
+          >
+            <div className="mt-2 space-y-3">
+              {templateSlots(templateTarget.prompt).map((slot, slotIndex) => (
+                <label key={slot} className="block">
+                  <span className="text-sm text-muted">{slot}</span>
+                  <input
+                    autoFocus={slotIndex === 0}
+                    value={slotValues[slot] ?? ''}
+                    onChange={(event) => setSlotValues((current) => ({ ...current, [slot]: event.target.value }))}
+                    aria-label={slot}
+                    className={`${fieldClass} mt-1`}
+                  />
+                </label>
+              ))}
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button type="button" onClick={() => setTemplateTarget(null)}>
+                Back
+              </Button>
+              <Button
+                type="submit"
+                kind="primary"
+                disabled={templateSlots(templateTarget.prompt).some((slot) => !slotValues[slot]?.trim())}
+              >
+                Insert prompt
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal
+        title="Chat budget"
+        description="Estimated spend cap for this chat, from the token counts providers report. New replies stop once it is spent."
+        open={budgetFor !== null}
+        onClose={() => setBudgetFor(null)}
+        className="max-w-md"
+      >
+        <p className="mt-1 text-sm text-muted">
+          Spent so far:{' '}
+          <span className="font-medium text-ink">{budgetSpent == null ? '…' : formatCost(budgetSpent)}</span>
+          {budgetCurrent != null && (
+            <>
+              {' '}
+              of <span className="font-medium text-ink">{formatCost(budgetCurrent)}</span>
+            </>
+          )}
+        </p>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            const parsed = Number.parseFloat(budgetText)
+            saveBudget(Number.isFinite(parsed) && parsed > 0 ? parsed : null)
+          }}
+        >
+          <input
+            type="number"
+            min={0}
+            step="0.1"
+            value={budgetText}
+            onChange={(event) => setBudgetText(event.target.value)}
+            placeholder="No cap (USD)"
+            aria-label="Chat budget in USD"
+            className={`${fieldClass} mt-3`}
+          />
+          <div className="mt-4 flex justify-end gap-2">
+            {budgetCurrent != null && (
+              <Button type="button" onClick={() => saveBudget(null)}>
+                Remove cap
+              </Button>
+            )}
+            <Button type="button" onClick={() => setBudgetFor(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" kind="primary">
+              Save budget
+            </Button>
+          </div>
+        </form>
       </Modal>
 
       <Modal
@@ -1065,6 +1510,161 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
 }
 
 
+/** The {{slots}} a prompt template asks for, in order, without repeats. */
+function templateSlots(prompt: string): string[] {
+  return [...new Set([...prompt.matchAll(/{{\s*([\w-]+)\s*}}/g)].map((match) => match[1]))]
+}
+
+/** A second chat beside the main one: read it, reply in it, approve its steps. */
+function SplitPane({
+  client,
+  conversationId,
+  conversations,
+  providers,
+  showThinking,
+  canApprove,
+  pricing,
+  fallbackModel,
+  onSwitch,
+  onClose,
+  run,
+}: {
+  client: Client
+  conversationId: string
+  conversations: ConversationSummary[]
+  providers: ProviderState[]
+  showThinking: boolean
+  canApprove: boolean
+  pricing?: Record<string, { input: number; output: number }>
+  fallbackModel: ModelRef | null
+  onSwitch: (id: string) => void
+  onClose: () => void
+  run: (action: Promise<unknown>) => Promise<boolean>
+}) {
+  const desktop = client.desktop
+  const [conv, setConv] = useState<Conversation | null>(null)
+  const [text, setText] = useState('')
+  const lastLoad = useRef(0)
+  const load = useCallback(async () => {
+    const fresh = await client.getConversation(conversationId)
+    if (fresh) setConv(fresh)
+  }, [client, conversationId])
+  useEffect(() => {
+    setConv(null)
+    setText('')
+    void load()
+  }, [conversationId, load])
+  useEffect(
+    () =>
+      client.subscribe((event) => {
+        if (event.type === 'conversation' && event.conversation.id === conversationId) {
+          setConv(event.conversation)
+        } else if ('conversationId' in event && event.conversationId === conversationId) {
+          const now = Date.now()
+          if (now - lastLoad.current > 300) {
+            lastLoad.current = now
+            void load()
+          }
+        }
+      }),
+    [client, conversationId, load],
+  )
+  const model: ModelRef | null =
+    [...(conv?.messages ?? [])].reverse().find((entry) => entry.model)?.model ?? fallbackModel
+  const mode = conv?.mode ?? 'standard'
+  const send = () => {
+    const value = text.trim()
+    if (!value || !model || conv?.busy) return
+    setText('')
+    void run(client.send({ conversationId, text: value, model, mode }))
+  }
+  return (
+    <section aria-label="Split chat" className="flex min-w-0 flex-1 flex-col border-l border-line">
+      <div className="flex items-center gap-1 border-b border-line px-3 py-1.5">
+        <select
+          value={conversationId}
+          onChange={(event) => onSwitch(event.target.value)}
+          aria-label="Split chat"
+          className="min-w-0 flex-1 truncate rounded-md bg-transparent px-1 py-1 text-sm outline-none hover:bg-hover"
+        >
+          {conversations.map((entry) => (
+            <option key={entry.id} value={entry.id}>
+              {entry.title}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close split view"
+          title="Close split view"
+          className="shrink-0 rounded-md p-1.5 text-muted hover:bg-hover hover:text-ink"
+        >
+          <X className="size-4" />
+        </button>
+      </div>
+      {conv ? (
+        <Thread
+          key={conversationId}
+          conversation={conv}
+          providers={providers}
+          showThinking={showThinking}
+          canApprove={canApprove}
+          onEdit={(messageId, next) =>
+            model ? run(client.editMessage(conversationId, messageId, next, { model, mode })) : Promise.resolve(false)
+          }
+          onRetry={() => {
+            if (model) void run(client.regenerate(conversationId, { model, mode }))
+          }}
+          onApprove={(stepId, approve, content) =>
+            void run(client.approveStep(conversationId, stepId, approve, content))
+          }
+          onUndo={desktop ? (stepId) => void run(desktop.undoStep(conversationId, stepId)) : undefined}
+          onUndoTurn={desktop ? (messageId) => void run(desktop.undoTurn(conversationId, messageId)) : undefined}
+          onCompact={desktop ? () => void run(desktop.compactConversation(conversationId)) : undefined}
+          onFork={(messageId) =>
+            void run(
+              (async () => {
+                onSwitch(await client.forkConversation(conversationId, messageId))
+              })(),
+            )
+          }
+          pricing={pricing}
+        />
+      ) : (
+        <div className="flex-1" />
+      )}
+      <div className="border-t border-line p-3">
+        {conv?.busy ? (
+          <Button className="h-9" onClick={() => void run(client.stop(conversationId))}>
+            Stop reply
+          </Button>
+        ) : (
+          <div className="flex items-end gap-2">
+            <textarea
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  send()
+                }
+              }}
+              rows={2}
+              placeholder="Reply in this chat…"
+              aria-label="Reply in the split chat"
+              className="min-w-0 flex-1 resize-none rounded-xl border border-line bg-ground px-3 py-2 text-sm outline-none placeholder:text-muted focus:border-blue/50"
+            />
+            <Button kind="primary" className="h-9 shrink-0" disabled={!text.trim() || !model} onClick={send}>
+              Send
+            </Button>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
 interface PaletteItem {
   id: string
   label: string
@@ -1073,13 +1673,14 @@ interface PaletteItem {
 }
 
 /** Ctrl+K overlay: fuzzy-free substring search over chats, commands and settings. */
-function CommandPalette({ items, onClose }: { items: PaletteItem[]; onClose: () => void }) {
+function CommandPalette({ items, onClose, onQuery }: { items: PaletteItem[]; onClose: () => void; onQuery?: (query: string) => void }) {
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
   const needle = query.trim().toLowerCase()
   const filtered = (needle ? items.filter((item) => item.label.toLowerCase().includes(needle)) : items).slice(0, 60)
 
   useEffect(() => setIndex(0), [query])
+  useEffect(() => onQuery?.(query), [onQuery, query])
   const choose = (item: PaletteItem | undefined) => {
     if (!item) return
     onClose()
@@ -1109,7 +1710,7 @@ function CommandPalette({ items, onClose }: { items: PaletteItem[]; onClose: () 
               onClose()
             }
           }}
-          placeholder="Jump to a chat, command or setting…"
+          placeholder="Jump to a chat, message, command or setting…"
           className="w-full border-b border-line bg-transparent px-4 py-3 text-[15px] outline-none placeholder:text-muted"
         />
         <div className="max-h-[50vh] overflow-y-auto p-1.5">

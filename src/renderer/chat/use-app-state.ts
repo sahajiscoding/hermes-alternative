@@ -23,6 +23,9 @@ function reduce(state: Loaded, action: Action): Loaded {
 
   const { event } = action
   switch (event.type) {
+    case 'openConversation':
+      // Navigation, not data — chat-app listens for it separately.
+      return state
     case 'conversation':
       return withConversation(state, event.conversation)
     case 'delta': {
