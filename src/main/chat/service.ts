@@ -254,24 +254,32 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     if (input.conversationId) {
       conversation = this.idle(input.conversationId)
     } else {
-      const now = Date.now()
-      conversation = {
-        id: crypto.randomUUID(),
-        title: titleFrom(text),
-        pinned: false,
-        createdAt: now,
-        updatedAt: now,
-        mode: input.mode,
-        messages: [],
-        busy: false,
-        workspace:
-          surface === 'desktop'
-            ? (input.workspace ?? this.projectById(input.projectId)?.folder ?? null)
-            : null,
-        projectId: input.projectId,
-        plan: Boolean(input.plan),
+      // An ACP session names its conversation up front, so the phone and the
+      // chat here stay the same thing across turns.
+      const existing = input.id ? this.store.get(input.id) : undefined
+      if (existing) {
+        if (existing.busy) throw new ChatError('Hermes is still answering that chat. Stop it, or wait for it to finish.')
+        conversation = existing
+      } else {
+        const now = Date.now()
+        conversation = {
+          id: input.id ?? crypto.randomUUID(),
+          title: titleFrom(text),
+          pinned: false,
+          createdAt: now,
+          updatedAt: now,
+          mode: input.mode,
+          messages: [],
+          busy: false,
+          workspace:
+            surface === 'desktop'
+              ? (input.workspace ?? this.projectById(input.projectId)?.folder ?? null)
+              : null,
+          projectId: input.projectId,
+          plan: Boolean(input.plan),
+        }
+        this.store.add(conversation)
       }
-      this.store.add(conversation)
     }
     // Per-chat budget: once a chat has spent its cap, new replies stop until it is raised.
     if (conversation.budgetUsd && conversation.budgetUsd > 0) {

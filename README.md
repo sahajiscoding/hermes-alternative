@@ -63,12 +63,35 @@ Commands start in the folder you gave it and run as you, with your permissions �
 
 A PIN pairs one phone, then changes. Phones can chat, but can't see keys or change settings. The connection is plain HTTP on your local network, so leave this off on public Wi-Fi.
 
+If the page opens but pairing won't go through, the pairing screen now says which of the two problems it is: no answer from the PC at all (same Wi-Fi? firewall on private networks? Settings → Phone switched on?) or the PC answered and the PIN is stale — the PIN changes after every pairing, so read the one on screen. A PC with Wi-Fi, Ethernet and a VPN has several addresses; the code uses the most likely one and **Try &lt;address&gt;** puts another in the code if that guess is wrong.
+
+The page is plain HTTP, and browsers only allow push notifications and dictation on HTTPS. So while the phone page is open, replies, approvals and everything else arrive over the connection instantly — but with the tab closed only the PC itself can notify you, and the microphone button isn't offered. Everything else works: chat, streaming replies, approvals, stopping a reply, forking, search, and tags.
+
 Two things borrowed from Sesori's phone cockpit belong here too:
 
 - **Answer prompts from your phone.** Turn on **Settings → Phone → Let paired phones approve changes** and a waiting "may I change this file?" or "run this command?" can be answered from the sofa, difference shown first. Off by default — and a phone still can't undo, reach files, or run anything on its own. On the PC itself, Hermes now pings you with a desktop notification the moment a step starts waiting, and when a reply lands.
 - **A Wi-Fi API for scripts and other apps.** The token from pairing also authenticates a small REST API: `GET /api/v1/health`, `GET /api/v1/conversations`, `POST /api/v1/conversations` (or `POST /api/v1/conversations/:id/messages`) to send a message, `POST /api/v1/conversations/:id/stop`, and the approvals endpoint above. Send it as `Authorization: Bearer <token>`. Same reach as a paired phone, nothing more.
 - **Push notifications.** Tap **Turn on notifications** in the phone view and the PC can ping the phone when a step is waiting or a reply lands, even with the Hermes tab closed — where the browser allows push subscriptions. Subscriptions live only in Hermes' data folder on the PC.
 - **Dictate prompts.** Where the browser supports speech recognition (most Android phones), the composer gains a microphone button; the words land in the draft for a quick fix-up before sending.
+
+## Drive it from the Sesori app
+
+Sesori is a phone app for steering coding agents on your own PC, and it can steer this one. Point its bridge at Hermes once:
+
+```bash
+sesori-bridge --hermes-bin "C:\Program Files\Hermes Alternative\Hermes Alternative.exe"
+```
+
+Then pick **Hermes** as the agent in the app. The bridge starts Hermes in `hermes acp` mode — the Agent Client Protocol over stdin/stdout — and from then on a session on your phone is a real chat here: the folder you open becomes the chat's folder, replies stream as they are written, and every file change or command arrives as a card showing the difference before it runs, exactly like the approval prompt on the PC. Stopping a turn, replaying a session's history after a reconnect, and reading thinking all work. Nothing has to be switched on under Settings → Phone for this; the bridge makes the connection, not the Wi-Fi server.
+
+Two things worth knowing:
+
+- An ACP session has the same reach as the desktop window — tools, folders and commands — because that is the point of driving a real session. Every step that touches the PC still waits for a yes unless **Auto-approve** is on, and the yes can come from your phone.
+- The window and a phone session can be open at once, and they keep separate views of the chat list until each reloads it. The model is the one chosen in Hermes (settings on a phone don't change it).
+
+The bridge asks the binary two questions before it will use it, and both are answered without a window: `acp --version` prints the protocol version to assume, and `status` prints the provider, model and folder that would answer, which is the label the app shows. The version printed is the oldest Hermes Agent release whose ACP dialect this app speaks — `0.20.0` — because everything behind a later version gate in that bridge (attaching to a gateway, injecting its own MCP tools) is a code path this app doesn't have.
+
+The same mode is what any other ACP client speaks, so `hermes acp` is not Sesori-specific.
 
 ## Build it yourself
 
@@ -86,6 +109,8 @@ npm run dist:win   # build the installer into dist-pack/
 | `npm run test:electron` | Starts the real app and checks its window (after `npm run build`) |
 | `npm run dist:portable` | Builds the portable `.exe` |
 | `npm run build:web` | Builds the download page, which Vercel deploys |
+
+`hermes acp` (or `--acp`) runs the app as an ACP agent on stdin/stdout, which is what an ACP client — Sesori's bridge included — launches to drive it. `hermes acp --version` prints the protocol version to assume and `hermes status` the provider and model that would answer, so a bridge can check the binary without opening a window.
 
 `src/main` is the Electron main process, `src/renderer` the interface (desktop window, phone page and download page), and `src/shared/types.ts` the contract between them.
 

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import type { DesktopApi, PhoneState } from '../../shared/types'
+import { useCopy } from '../lib/copy'
 import { Button, Problem } from '../ui'
 import { Row, useCall } from './settings-dialog'
 import { Toggle } from './toggle'
@@ -48,6 +49,20 @@ POST /api/v1/conversations/:id/approvals/:stepId   {"approve": true}`}</pre>
           </p>
         </section>
       )}
+      <section className="border-b border-line py-4 text-sm">
+        <h3 className="font-medium">Drive Hermes from the Sesori app</h3>
+        <p className="mt-1 max-w-md leading-relaxed text-muted">
+          The Sesori phone app can steer real coding sessions on this PC. Point its bridge at Hermes once, and pick
+          Hermes there instead of another agent:
+        </p>
+        <pre className="mt-2 max-w-md overflow-x-auto rounded-lg border border-line bg-surface p-3 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{`sesori-bridge --hermes-bin "C:\\Program Files\\Hermes Alternative\\Hermes Alternative.exe"`}</pre>
+        <p className="mt-2 max-w-md leading-relaxed text-muted">
+          The bridge starts Hermes in its <span className="font-mono">acp</span> mode, so a session from your phone
+          works in the folder you open there, with the same model, tools and checkpoints — and every file change or
+          command still waits for a yes, shown on the phone first. Nothing here needs to be on: the connection is
+          the bridge’s, not this server’s.
+        </p>
+      </section>
       {phone.running && <Pairing phone={phone} onNewPin={() => void call(() => desktop.newPin())} />}
       {phone.devices.length > 0 && (
         <section className="py-4">
@@ -72,8 +87,14 @@ POST /api/v1/conversations/:id/approvals/:stepId   {"approve": true}`}</pre>
 }
 
 function Pairing({ phone, onNewPin }: { phone: PhoneState; onNewPin: () => void }) {
-  const [address, ...others] = phone.addresses.map((host) => `http://${host}:${phone.port}/mobile`)
+  const addresses = phone.addresses.map((host) => `http://${host}:${phone.port}/mobile`)
+  // A PC with Wi-Fi, Ethernet and a VPN has several addresses and only some of
+  // them reach the phone, so the one in the code is a choice, not a guess.
+  const [chosen, setChosen] = useState(0)
+  const address = addresses[chosen] ?? addresses[0]
+  const others = addresses.filter((entry) => entry !== address)
   const [code, setCode] = useState<string>()
+  const [copied, copy] = useCopy()
 
   useEffect(() => {
     if (!address) return setCode(undefined)
@@ -95,6 +116,21 @@ function Pairing({ phone, onNewPin }: { phone: PhoneState; onNewPin: () => void 
         <div className="min-w-52 flex-1 space-y-3 text-sm">
           <p>Scan this with your phone’s camera. You can also open this address and type the PIN:</p>
           <p className="font-mono break-all select-all">{address}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button className="h-8" onClick={() => copy(address)}>
+              {copied ? 'Copied' : 'Copy link'}
+            </Button>
+            {others.map((entry) => (
+              <Button
+                key={entry}
+                className="h-8"
+                onClick={() => setChosen(addresses.indexOf(entry))}
+                title={`Use ${entry} for the code instead`}
+              >
+                {`Try ${new URL(entry).host}`}
+              </Button>
+            ))}
+          </div>
           <p className="flex items-center gap-3">
             <span className="font-mono text-2xl tracking-widest select-all">{phone.pin}</span>
             <Button className="h-8" onClick={onNewPin}>
@@ -105,8 +141,14 @@ function Pairing({ phone, onNewPin }: { phone: PhoneState; onNewPin: () => void 
         </div>
       </div>
       <p className="mt-4 text-sm leading-relaxed text-muted">
-        Each PIN pairs one phone. If Windows asks about the firewall, allow private networks. Traffic on your Wi-Fi isn’t
-        encrypted, so leave this off on public networks.
+        Each PIN pairs one phone. If Windows asks about the firewall, allow private networks — if the page won’t open at
+        all, that is almost always what’s blocking it. Traffic on your Wi-Fi isn’t encrypted, so leave this off on public
+        networks.
+      </p>
+      <p className="mt-3 text-sm leading-relaxed text-muted">
+        The phone page is plain HTTP, and browsers only allow push notifications and dictation on HTTPS. While the phone
+        page is open, replies, approvals and everything else still arrive instantly over the connection; with the tab
+        closed, only the PC itself can notify you.
       </p>
     </section>
   )

@@ -986,7 +986,10 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     const other = app.conversations.find((entry) => entry.id !== openId)
     if (other) setSplitId(other.id)
   }
-  const voiceSupported = 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window
+  // A phone on plain HTTP has the constructor but no microphone permission to
+  // give: offer the button only where the browser will actually listen.
+  const voiceSupported =
+    ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window) && window.isSecureContext !== false
   const composer = (
     <Composer
       key={`${draftKey}:${composerTick}`}

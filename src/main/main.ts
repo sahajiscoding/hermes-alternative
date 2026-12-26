@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import electronUpdater from 'electron-updater'
 import type { AppEvent, Settings } from '../shared/types.js'
+import { runAcp } from './acp/mode.js'
 import { createApi, eventForPhone } from './api.js'
 import { CredentialStore } from './chat/credentials.js'
 import type { Fetch } from './chat/providers.js'
@@ -11,7 +12,7 @@ import { ElectronBrowserDriver, ElectronScreenDriver } from './chat/browser.js'
 import { ElectronDesktopDriver } from './chat/desktop.js'
 import { TaskRunner } from './chat/tasks.js'
 import { AuditLog } from './chat/audit.js'
-import { parseCliArgs, CLI_HELP, type CliCommand } from './chat/cli.js'
+import { parseCliArgs, statusReport, ACP_COMPAT_VERSION, CLI_HELP, type CliCommand } from './chat/cli.js'
 import { ChatStore } from './chat/store.js'
 import { PhoneServer } from './phone/server.js'
 import { PushService } from './phone/push.js'
@@ -109,6 +110,7 @@ function start(): void {
   const updater = new Updater(app.getVersion(), createInstaller(), (update) => emit({ type: 'update', update }), systemFetch)
   const phone = new PhoneServer({
     dataDir,
+    version: app.getVersion(),
     push,
     rendererDir,
     call: (method, args) => api.fromPhone(method, args),
@@ -596,6 +598,22 @@ if (cli?.kind === 'version') {
   app.exit(0)
 } else if (cli?.kind === 'run') {
   void app.whenReady().then(() => runCli(cli))
+} else if (cli?.kind === 'acp') {
+  // Before the single-instance lock: a phone's bridge starts this while the
+  // window is open, and both may run at once.
+  if (cli.versionOnly) {
+    console.log(ACP_COMPAT_VERSION)
+    app.exit(0)
+  } else {
+    void app.whenReady().then(() => runAcp(systemFetch))
+  }
+} else if (cli?.kind === 'status') {
+  // A bridge asks this before it will launch the agent, so it must answer
+  // without a window and exit on its own.
+  void app.whenReady().then(() => {
+    console.log(statusReport(app.getVersion(), new ChatStore(path.join(app.getPath('userData'), 'data')).settings))
+    app.exit(0)
+  })
 } else if (app.requestSingleInstanceLock()) {
   app.setAppUserModelId('com.hermes.alternative')
   app.on('window-all-closed', () => {
