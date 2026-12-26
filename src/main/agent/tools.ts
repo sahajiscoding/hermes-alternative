@@ -139,6 +139,83 @@ export const TOOLS: ToolDefinition[] = [
       required: ['name', 'instructions'],
     },
   },
+  {
+    name: 'delegate',
+    description:
+      'Send a helper agent to look into one well-defined question — search the folder, read several files, compare approaches — while you keep working. The helper can only read (and fetch pages never; it stays in the folder), and reports back a summary you then use. Give it a precise, self-contained task. The user approves the handoff first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: 'What the helper should find out, precisely enough to work alone.' },
+      },
+      required: ['task'],
+    },
+  },
+  {
+    name: 'web_fetch',
+    description:
+      'Read a web page as text — documentation, an article, an API response. Returns the readable text, capped. The user approves the address first. To interact with a page instead of just reading it, use the browser tools.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'The http(s) address to read.' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'browser_open',
+    description:
+      'Open a page in the Hermes browser window — a real browser the user can watch, on the user’s own PC. Use it to search the web (open a search engine), open documentation, or work a site step by step with browser_snapshot, browser_click and browser_type. The user approves each action.',
+    parameters: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'The http(s) address to open.' } },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'browser_snapshot',
+    description:
+      'Look at the page currently open in the Hermes browser: its text and a numbered list of the things that can be clicked or typed into. Read this before clicking or typing, and again after each action. Numbers refer to the most recent snapshot.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_click',
+    description:
+      'Click something on the page in the Hermes browser, by its snapshot number (or a CSS selector). The user approves first. Snapshot again afterwards to see what changed.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Snapshot number, or a CSS selector.' },
+      },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'browser_type',
+    description:
+      'Type into a field on the page in the Hermes browser, by its snapshot number (or a CSS selector). Set submit to true to press Enter afterwards, as after typing into a search box. The user approves first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Snapshot number, or a CSS selector.' },
+        text: { type: 'string', description: 'The text to put in the field.' },
+        submit: { type: 'boolean', description: 'Press Enter when the text is in.' },
+      },
+      required: ['target', 'text'],
+    },
+  },
+  {
+    name: 'browser_screenshot',
+    description:
+      'Take a screenshot of the Hermes browser window and look at it yourself as an image. Use it when the page is visual — layout, canvas, a chart, a login screen — or when text alone is not enough to say what is on the page. The user approves first.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_close',
+    description: 'Close the Hermes browser window. The user approves first.',
+    parameters: { type: 'object', properties: {} },
+  },
 ]
 
 /** The tools that change a file on disk. Shown as a difference and undoable. */
@@ -147,8 +224,22 @@ export const READ_ONLY_TOOLS = new Set(['list_files', 'glob_files', 'read_file',
 
 export const CHANGES_FILES = new Set(['write_file', 'edit_file', 'save_memory', 'create_skill'])
 
-/** Everything that touches the PC, and so waits for the user — unless auto-approve is on. */
-export const PERMISSION_TOOLS = new Set([...CHANGES_FILES, 'run_command'])
+/**
+ * Everything that touches the PC or the outside world, and so waits for the
+ * user — unless auto-approve is on. browser_snapshot is the one exception:
+ * it only reads the page the user is already watching in the Hermes window.
+ */
+export const PERMISSION_TOOLS = new Set([
+  ...CHANGES_FILES,
+  'run_command',
+  'web_fetch',
+  'delegate',
+  'browser_open',
+  'browser_click',
+  'browser_type',
+  'browser_screenshot',
+  'browser_close',
+])
 
 export interface ToolOutcome extends Partial<Change> {
   /** What goes back to the model. */
@@ -201,6 +292,10 @@ export async function runTool(
   if (name === 'run_command') {
     const command = need(input.command, 'command')
     return { result: await runCommand(workspace, command, timeoutOf(input.timeout_s), signal, onOutput) }
+  }
+
+  if (name === 'web_fetch') {
+    return { result: await fetchPageText(need(input.url, 'url')) }
   }
 
   if (name === 'write_file') {
@@ -330,4 +425,71 @@ function size(bytes?: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** Link-local addresses that answer for cloud credentials. Never fetched, approved or not. */
+const METADATA_HOSTS = new Set(['169.254.169.254', '100.100.100.200', 'metadata.google.internal'])
+
+/** Reads one web page as text. Capped, timed out, and refused for anything that is not a readable page. */
+async function fetchPageText(rawUrl: string): Promise<string> {
+  let url: URL
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new ChatError(`“${rawUrl}” is not a web address.`)
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new ChatError('web_fetch only opens http and https pages.')
+  }
+  if (METADATA_HOSTS.has(url.hostname)) {
+    throw new ChatError('Refusing to fetch a cloud metadata address.')
+  }
+  let response: Response
+  try {
+    response = await fetch(url, {
+      headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Hermes/1.x', accept: 'text/html,application/xhtml+xml,text/plain,application/json' },
+      signal: AbortSignal.timeout(20_000),
+    })
+  } catch (error) {
+    throw new ChatError(`Could not reach ${url.hostname}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const finalUrl = new URL(response.url || url.href)
+  if (METADATA_HOSTS.has(finalUrl.hostname)) throw new ChatError('Refusing to fetch a cloud metadata address.')
+  if (!response.ok) throw new ChatError(`The page at ${finalUrl.hostname} answered ${response.status} ${response.statusText}.`)
+  const type = response.headers.get('content-type') ?? ''
+  const body = await response.text().catch(() => '')
+  let text: string
+  if (/html/i.test(type) || /^\s*(<!doctype|<html)/i.test(body)) {
+    text = htmlToText(body)
+  } else if (/^(text\/|application\/(json|xml))/.test(type)) {
+    text = body
+  } else {
+    throw new ChatError(`That address returned ${type || 'a file'}, not a page that can be read as text. Open it with browser_open to look at it in the Hermes browser.`)
+  }
+  const trimmed = text.replace(/\s+/g, ' ').trim()
+  const capped = trimmed.length > 30_000 ? `${trimmed.slice(0, 29_700)}\n… (the rest was cut off)` : trimmed
+  return `From ${finalUrl.href}:\n\n${capped || '(the page had no readable text)'}`
+}
+
+/** Rough readable text out of a page: scripts and styles dropped, tags unwrapped, entities decoded. */
+function htmlToText(html: string): string {
+  const decoded = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|section|article)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, num) => String.fromCodePoint(Number(num)))
+    .replace(/&amp;/g, '&')
+  return decoded
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
 }

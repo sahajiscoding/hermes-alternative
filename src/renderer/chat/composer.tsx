@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { ArrowUp, Check, ChevronDown, CircleHelp, FileText, FolderOpen, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, X } from 'lucide-react'
+import { ArrowUp, Bot, Check, ChevronDown, CircleHelp, Clock, Download, FileText, FolderOpen, GitBranch, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, WandSparkles, X } from 'lucide-react'
 import type { Attachment, ChatMode, SkillInfo } from '../../shared/types'
 import { MODES, modeInfo } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -18,6 +18,11 @@ const COMMAND_ICONS = {
   settings: Settings,
   help: CircleHelp,
   skill: Sparkles,
+  model: Bot,
+  download: Download,
+  tasks: Clock,
+  diff: GitBranch,
+  init: WandSparkles,
 } as const
 
 export type SlashIcon = keyof typeof COMMAND_ICONS
@@ -261,7 +266,7 @@ export function Composer({
         skillPath: skill.path,
         run: () => {},
       }))
-    return [...builtins, ...skills].slice(0, 8)
+    return [...builtins, ...skills].slice(0, 12)
   }, [slash, commands, skillList])
 
   const runSlashCommand = async (command: SlashCommand) => {

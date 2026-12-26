@@ -277,7 +277,7 @@ export type WirePart =
 export type WireMessage =
   | { role: 'user'; content: string | WirePart[] }
   | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }
-  | { role: 'tool'; toolCallId: string; content: string }
+  | { role: 'tool'; toolCallId: string; content: string | WirePart[] }
 
 export interface StreamRequest {
   model: string
@@ -417,7 +417,8 @@ function openAiBody(input: StreamRequest): Record<string, unknown> {
     messages: [
       { role: 'system', content: input.system },
       ...input.messages.map((message) => {
-        if (message.role === 'tool') return { role: 'tool', tool_call_id: message.toolCallId, content: message.content }
+        if (message.role === 'tool')
+          return { role: 'tool', tool_call_id: message.toolCallId, content: openAiContent(message.content) }
         if (message.role === 'assistant' && message.toolCalls?.length) {
           return {
             role: 'assistant',
@@ -448,7 +449,11 @@ function anthropicBody(input: StreamRequest): Record<string, unknown> {
   for (const message of input.messages) {
     if (message.role === 'tool') {
       // Results for one turn go back together, in a single user message.
-      const result = { type: 'tool_result', tool_use_id: message.toolCallId, content: message.content }
+      const result = {
+        type: 'tool_result',
+        tool_use_id: message.toolCallId,
+        content: typeof message.content === 'string' ? message.content : anthropicContent(message.content),
+      }
       const last = messages.at(-1)
       if (last?.role === 'user' && Array.isArray(last.content) && (last.content as any[])[0]?.type === 'tool_result') {
         ;(last.content as unknown[]).push(result)

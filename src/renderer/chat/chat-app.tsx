@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { conversationToMarkdown } from '../../shared/export-chat'
 import { flushSync } from 'react-dom'
 import { Settings as SettingsIcon } from 'lucide-react'
 import type { Attachment, ChatMode, ConversationSummary, ModelRef, ProviderId } from '../../shared/types'
@@ -44,6 +45,9 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const [pickedPlan, setPickedPlan] = useState(false)
   const [problem, setProblem] = useState<string | null>(null)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [diffText, setDiffText] = useState<string | null>(null)
+  /** Bumped by `/model` to pop the model picker open. */
+  const [modelSignal, setModelSignal] = useState(0)
   const drafts = useRef<Record<string, string>>({})
   const search = useRef<HTMLInputElement>(null)
 
@@ -238,6 +242,30 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     desktop && openId ? () => void run(desktop.compactConversation(openId)) : undefined
 
   // `/` commands, Claude Code style. Skills from the folder join in the composer.
+  const exportChat = useCallback(() => {
+    if (!openId || !conversation) {
+      onError(new Error('Open a chat first — there is nothing to export yet.'))
+      return
+    }
+    const markdown = conversationToMarkdown(conversation)
+    const name = `${conversation.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'chat'}.md`
+    void run(
+      (async () => {
+        if (desktop) {
+          await desktop.saveTextFile(name, markdown)
+        } else {
+          // A phone browser saves downloads itself.
+          const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown' }))
+          const link = document.createElement('a')
+          link.href = url
+          link.download = name
+          link.click()
+          URL.revokeObjectURL(url)
+        }
+      })(),
+    )
+  }, [conversation, desktop, onError, openId, run])
+
   const commands: SlashCommand[] = [
     {
       id: 'plan',
@@ -259,9 +287,54 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           },
         ]
       : []),
+    { id: 'model', name: 'model', icon: 'model', description: 'Switch the model for the next reply', run: () => setModelSignal((n) => n + 1) },
     { id: 'new', name: 'new', icon: 'new', description: 'Start a new chat', run: () => open(null) },
+    ...(openId
+      ? [
+          {
+            id: 'export',
+            name: 'export',
+            icon: 'download' as const,
+            description: 'Save this chat as a Markdown file',
+            run: exportChat,
+          },
+        ]
+      : []),
+    ...(desktop && folder
+      ? [
+          {
+            id: 'diff',
+            name: 'diff',
+            icon: 'diff' as const,
+            description: "Show this folder's uncommitted changes",
+            run: () =>
+              void run(
+                (async () => setDiffText(await desktop.folderDiff(folder)))(),
+              ),
+          },
+          {
+            id: 'init',
+            name: 'init',
+            icon: 'init' as const,
+            description: 'Have Hermes draft an AGENTS.md for this folder',
+            run: () =>
+              void send(
+                'Look through this folder — its structure, key files, how it is built, tested and run, and the conventions that matter — then create an AGENTS.md at its root that a coding session should read first. Keep it concise and accurate, and only include what you verified in the files. If AGENTS.md already exists, update it instead of duplicating it.',
+                [],
+                false,
+              ),
+          },
+        ]
+      : []),
     ...(desktop
       ? [
+          {
+            id: 'tasks',
+            name: 'tasks',
+            icon: 'tasks' as const,
+            description: 'Scheduled tasks — prompts that run themselves',
+            run: () => openSettings('tasks'),
+          },
           {
             id: 'folder',
             name: 'folder',
@@ -316,6 +389,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       modelPicker={
         <ModelPicker
           providers={app.providers}
+          openSignal={modelSignal}
           value={model}
           onChange={setPickedModel}
           onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
@@ -416,6 +490,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 onUndo={desktop ? onUndo : undefined}
                 onSaveFiles={desktop ? onSaveFiles : undefined}
                 onCompact={onCompact}
+                pricing={app.settings.modelPricing}
               />
             ) : (
               <div className="flex-1" />
@@ -436,6 +511,23 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       </div>
 
       <Modal
+        title="Uncommitted changes"
+        description={folder ? `git diff in ${folder}` : undefined}
+        open={diffText !== null}
+        onClose={() => setDiffText(null)}
+        className="max-w-3xl"
+      >
+        <pre className="max-h-[55vh] overflow-auto rounded-xl bg-ground p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere">
+          {diffText}
+        </pre>
+        <div className="mt-4 flex justify-end">
+          <Button kind="primary" onClick={() => setDiffText(null)}>
+            Done
+          </Button>
+        </div>
+      </Modal>
+
+      <Modal
         title="Slash commands"
         description="Type / at the start of a message. Enter runs the highlighted one instead of sending it."
         open={helpOpen}
@@ -450,6 +542,27 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           <p>
             <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/compact</code> — fold this
             chat’s earlier turns into a summary it keeps working from.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/model</code> — switch the model
+            for the next reply.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/export</code> — save this chat as
+            a Markdown file.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/diff</code> — show this folder’s
+            uncommitted git changes.
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/init</code> — have Hermes look
+            through the folder and draft an <code className="font-mono text-[13px]">AGENTS.md</code> for it
+            (needs plan mode off).
+          </p>
+          <p>
+            <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/tasks</code> — scheduled tasks:
+            prompts that run themselves on a timer.
           </p>
           <p>
             <code className="rounded bg-hover px-1.5 py-0.5 font-mono text-[13px]">/new</code> — start a fresh chat.

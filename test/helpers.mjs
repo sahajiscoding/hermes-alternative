@@ -119,7 +119,7 @@ function buildEvents(anthropic, { chunks = [], thoughts = [], toolCalls = [], us
   return events
 }
 
-export async function chatSetup(t, { fetcher } = {}) {
+export async function chatSetup(t, { fetcher, browser } = {}) {
   const dataDir = tempDir()
   const provider = await fakeProvider(t)
   const events = []
@@ -129,7 +129,7 @@ export async function chatSetup(t, { fetcher } = {}) {
     for (const listener of listeners) listener(event)
   }
   const store = new ChatStore(dataDir)
-  const chat = new ChatService(store, new CredentialStore(dataDir, cipher), emit, fetcher ?? provider.fetch)
+  const chat = new ChatService(store, new CredentialStore(dataDir, cipher), emit, fetcher ?? provider.fetch, browser ?? null)
 
   /** Resolves with the conversation once its reply has finished. */
   const finished = (id) =>

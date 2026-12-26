@@ -1,15 +1,16 @@
 import { useState, type ReactNode } from 'react'
 import { Tabs } from 'radix-ui'
-import { MessageSquareText, RefreshCw, SlidersHorizontal, Smartphone, type LucideIcon } from 'lucide-react'
+import { Clock, MessageSquareText, RefreshCw, SlidersHorizontal, Smartphone, type LucideIcon } from 'lucide-react'
 import type { AppState, DesktopApi, PhoneState, ProviderId, UpdateState } from '../../shared/types'
 import { cn } from '../lib/utils'
 import { Modal } from '../ui'
 import { GeneralPanel } from './general-panel'
 import { ModelsPanel } from './models-panel'
 import { PhonePanel } from './phone-panel'
+import { TasksPanel } from './tasks-section'
 import { UpdatesPanel } from './updates-panel'
 
-export type Section = 'models' | 'general' | 'phone' | 'updates'
+export type Section = 'models' | 'general' | 'phone' | 'tasks' | 'updates'
 
 export type DesktopState = AppState & { update: UpdateState; phone: PhoneState }
 
@@ -17,6 +18,7 @@ const SECTIONS: [Section, string, LucideIcon][] = [
   ['models', 'Models', MessageSquareText],
   ['general', 'General', SlidersHorizontal],
   ['phone', 'Phone', Smartphone],
+  ['tasks', 'Tasks', Clock],
   ['updates', 'Updates', RefreshCw],
 ]
 
@@ -36,6 +38,7 @@ export function SettingsDialog({ desktop, app, section, onSection, connecting, o
     models: <ModelsPanel desktop={desktop} providers={app.providers} connecting={connecting} onConnected={onConnected} />,
     general: <GeneralPanel desktop={desktop} settings={app.settings} chats={app.conversations.length} />,
     phone: <PhonePanel desktop={desktop} phone={app.phone} enabled={app.settings.phoneAccess} approvals={app.settings.phoneApprovals} />,
+    tasks: <TasksPanel desktop={desktop} settings={app.settings} providers={app.providers} />,
     updates: <UpdatesPanel desktop={desktop} update={app.update} automatic={app.settings.autoCheckUpdates} />,
   }
   return (

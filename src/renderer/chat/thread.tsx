@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ListChecks, Minimize2 } from 'lucide-react'
+import { ArrowDown, Gauge, ListChecks, Minimize2 } from 'lucide-react'
 import type { ArtifactFile } from '../../shared/artifacts'
-import type { Conversation, ProviderState } from '../../shared/types'
+import { estimateCost, formatCost } from '../../shared/pricing'
+import type { Conversation, PricePer1M, ProviderState } from '../../shared/types'
 import { modelName } from '../lib/models'
 import { Button } from '../ui'
 import { AssistantMessage, UserMessage } from './message'
@@ -21,10 +22,12 @@ interface Props {
   onSaveFiles?: (files: ArtifactFile[]) => void
   /** Folds older turns into a summary. Desktop only; absent on phones. */
   onCompact?: () => void
+  /** Per-model price overrides, for the chat's estimated spend. */
+  pricing?: Record<string, PricePer1M>
 }
 
 /** Mount with the conversation id as `key`, so each one starts at its newest message. */
-export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles, onCompact }: Props) {
+export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles, onCompact, pricing }: Props) {
   const { messages, busy } = conversation
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -52,6 +55,28 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
   // A new question always brings the reader back down.
   const lastQuestion = messages.findLast(({ role }) => role === 'user')?.id
   const canCompact = !busy && messages.length > 5 && (conversation.compactedCount ?? 0) < messages.length - 4
+
+  // Rough size of what the model is carrying, and what this chat has cost at listed prices.
+  const uncovered = messages.slice(conversation.compactedCount ?? 0)
+  const contextTokens = Math.round(
+    ((conversation.summary?.length ?? 0) +
+      uncovered.reduce(
+        (total, entry) =>
+          total + entry.content.length + (entry.attachments?.reduce((sum, att) => sum + (att.content?.length ?? 0), 0) ?? 0),
+        0,
+      )) /
+      4,
+  )
+  let spent = 0
+  let priced = false
+  for (const entry of messages) {
+    const cost = entry.model ? estimateCost(entry.model, entry.usage, pricing) : undefined
+    if (cost != null) {
+      spent += cost
+      priced = true
+    }
+  }
+  const showStats = messages.length >= 6 && contextTokens > 0
   useEffect(toEnd, [lastQuestion])
 
   const top = useRef(0)
@@ -69,7 +94,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
     <div className="relative min-h-0 flex-1">
       <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto">
         <div ref={content} className="mx-auto flex max-w-3xl flex-col gap-7 px-4 pt-6 pb-8 sm:px-6">
-          {(conversation.plan || conversation.summary || canCompact) && (
+          {(conversation.plan || conversation.summary || canCompact || showStats) && (
             <div className="space-y-2">
               {conversation.plan && (
                 <p className="flex items-center gap-2 text-sm text-blue">
@@ -84,6 +109,14 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
                   </summary>
                   <p className="mt-2 leading-relaxed whitespace-pre-wrap">{conversation.summary}</p>
                 </details>
+              )}
+              {showStats && (
+                <p className="flex items-center gap-2 text-sm text-muted">
+                  <Gauge className="size-4 shrink-0" />
+                  ≈ {shortCount(contextTokens)} tokens of context ({uncovered.length} messages
+                  {conversation.summary ? ' + the summary of earlier turns' : ''})
+                  {priced && <> · ≈ {formatCost(spent)} spent so far</>}
+                </p>
               )}
               {canCompact && onCompact && (
                 <Button onClick={onCompact} className="gap-1.5" title="Replace the older turns with a summary, so long chats stay within the model's reach">
@@ -110,6 +143,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
                 onApprove={onApprove}
                 onUndo={onUndo}
                 onSaveFiles={busy ? undefined : onSaveFiles}
+                pricing={pricing}
               />
             )
           })}
@@ -132,4 +166,9 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
       </p>
     </div>
   )
+}
+
+/** 12,345 → "12.3k", for the context meter. */
+function shortCount(value: number): string {
+  return value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value)
 }

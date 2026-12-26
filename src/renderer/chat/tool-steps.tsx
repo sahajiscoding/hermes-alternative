@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Brain, Check, ChevronRight, FileText, Files, FolderOpen, ListTodo, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
+import { Bot, Brain, Camera, Check, ChevronRight, Eye, FileText, Files, FolderOpen, Globe, Keyboard, ListTodo, MousePointerClick, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
 import { lineDiff, onlyChanges } from '../lib/diff'
 import { cn } from '../lib/utils'
@@ -60,6 +60,14 @@ const ICONS: Record<string, typeof FileText> = {
   edit_file: Pencil,
   save_memory: Brain,
   create_skill: Sparkles,
+  delegate: Bot,
+  web_fetch: Globe,
+  browser_open: Globe,
+  browser_snapshot: Eye,
+  browser_click: MousePointerClick,
+  browser_type: Keyboard,
+  browser_screenshot: Camera,
+  browser_close: X,
 }
 
 const VERBS: Record<string, string> = {
@@ -73,6 +81,14 @@ const VERBS: Record<string, string> = {
   edit_file: 'Changed',
   save_memory: 'Saved a lesson to',
   create_skill: 'Created a skill',
+  delegate: 'Asked a helper to',
+  web_fetch: 'Fetched',
+  browser_open: 'Opened',
+  browser_snapshot: 'Looked at',
+  browser_click: 'Clicked',
+  browser_type: 'Typed into',
+  browser_screenshot: 'Screenshotted',
+  browser_close: 'Closed',
 }
 
 /** The files a reply touched, and any change still waiting for an answer. */
@@ -111,7 +127,7 @@ function Step({
   const [open, setOpen] = useState(step.status === 'waiting')
   const Icon = ICONS[step.name] ?? FileText
   const name = step.path ?? (typeof step.input.path === 'string' ? step.input.path : undefined)
-  const waiting = step.status === 'waiting' && isChange(step)
+  const waiting = step.status === 'waiting' && PERMISSION_NAMES.has(step.name)
   const label =
     step.name === 'search_files'
       ? `Searched for “${String(step.input.query ?? '')}”`
@@ -121,7 +137,19 @@ function Step({
           ? 'Saved a lesson to memory'
           : step.name === 'create_skill'
             ? `Created the skill “${String(step.input.name ?? '')}”`
-            : `${VERBS[step.name] ?? step.name} ${name ?? 'the folder'}`
+            : step.name === 'delegate'
+              ? `Helper: “${String(step.input.task ?? '')}”`
+              : step.name === 'browser_open' || step.name === 'web_fetch'
+                ? `${VERBS[step.name]} ${hostOf(String(step.input.url ?? ''))}`
+                : step.name === 'browser_click' || step.name === 'browser_type'
+                  ? `${VERBS[step.name]} ${String(step.input.target ?? 'the page')}`
+                  : step.name === 'browser_snapshot'
+                    ? 'Looked at the browser page'
+                    : step.name === 'browser_screenshot'
+                      ? 'Took a screenshot of the browser'
+                      : step.name === 'browser_close'
+                        ? 'Closed the browser window'
+                        : `${VERBS[step.name] ?? step.name} ${name ?? 'the folder'}`
 
   return (
     <div
@@ -138,7 +166,13 @@ function Step({
       >
         <Icon className={cn('size-4 shrink-0', waiting || step.status === 'running' ? 'animate-pulse text-blue' : 'text-muted')} />
         <span className={cn('min-w-0 flex-1 truncate', step.status === 'failed' && 'text-red')}>
-          {step.status === 'rejected' ? (step.name === 'run_command' ? 'Didn’t run: ' : 'Not changed: ') : ''}
+          {step.status === 'rejected'
+            ? step.name === 'run_command'
+              ? 'Didn’t run: '
+              : step.name.startsWith('browser_') || step.name === 'delegate' || step.name === 'web_fetch'
+                ? 'Not done: '
+                : 'Not changed: '
+            : ''}
           {label}
           {step.undone && ' (undone)'}
         </span>
@@ -162,6 +196,9 @@ function Step({
               {step.result}
             </pre>
           )}
+          {step.image && (
+            <img src={step.image} alt="Browser screenshot" className="max-h-64 w-auto rounded-lg border border-line" />
+          )}
           {step.status === 'failed' && step.result && <p className="text-sm text-red">{step.result}</p>}
           {step.status === 'rejected' && <p className="text-sm text-muted">{step.result}</p>}
         </div>
@@ -170,19 +207,15 @@ function Step({
       {waiting && (
         <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-2.5">
           <p className="mr-auto text-sm">
-            {canApprove
-              ? step.name === 'run_command'
-                ? 'Run this on your PC?'
-                : 'Let this change be made?'
-              : 'Approve this in Hermes on your PC.'}
+            {canApprove ? approvalWords(step).question : 'Approve this in Hermes on your PC.'}
           </p>
           {canApprove && onApprove && (
             <>
               <Button className="h-8" onClick={() => onApprove(step.id, false)}>
-                {step.name === 'run_command' ? 'Don’t run it' : 'Don’t change it'}
+                {approvalWords(step).no}
               </Button>
               <Button kind="primary" className="h-8" onClick={() => onApprove(step.id, true)}>
-                {step.name === 'run_command' ? 'Run it' : 'Make the change'}
+                {approvalWords(step).yes}
               </Button>
             </>
           )}
@@ -199,6 +232,41 @@ function Step({
       )}
     </div>
   )
+}
+
+/** Mirrors the main process's PERMISSION_TOOLS: steps that wait for the user's say-so. */
+const PERMISSION_NAMES = new Set([
+  'write_file',
+  'edit_file',
+  'save_memory',
+  'create_skill',
+  'run_command',
+  'web_fetch',
+  'delegate',
+  'browser_open',
+  'browser_click',
+  'browser_type',
+  'browser_screenshot',
+  'browser_close',
+])
+
+/** The words for asking before a step happens, by what kind of step it is. */
+function approvalWords(step: ToolStep): { question: string; yes: string; no: string } {
+  if (step.name === 'run_command') return { question: 'Run this on your PC?', yes: 'Run it', no: 'Don’t run it' }
+  if (step.name === 'delegate') return { question: 'Send a helper to look into this?', yes: 'Send the helper', no: 'Don’t send it' }
+  if (step.name.startsWith('browser_'))
+    return { question: 'Let Hermes do this in its browser window?', yes: 'Allow it', no: 'Don’t allow it' }
+  if (step.name === 'web_fetch') return { question: 'Fetch this page?', yes: 'Fetch it', no: 'Don’t fetch it' }
+  return { question: 'Let this change be made?', yes: 'Make the change', no: 'Don’t change it' }
+}
+
+/** The host part of a URL, for step labels. The raw text when it isn't one. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname
+  } catch {
+    return url
+  }
 }
 
 const isChange = (step: ToolStep) =>

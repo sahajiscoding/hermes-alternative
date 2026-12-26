@@ -22,11 +22,18 @@ interface Parts {
   onSettings: (settings: Settings, patch: Partial<Settings>) => Promise<void>
   /** Opens Windows’ folder picker. Lives here so the chat code never imports Electron. */
   pickFolder?: () => Promise<string | null>
+  /** Asks where to save a text file and writes it, for `/export`. Same reason as above. */
+  saveTextFile?: (name: string, content: string) => Promise<boolean>
 }
 
 /** Builds the calls the desktop window and paired phones are allowed to make. */
-export function createApi({ store, chat, updater, phone, onSettings, pickFolder }: Parts) {
+export function createApi({ store, chat, updater, phone, onSettings, pickFolder, saveTextFile }: Parts) {
   const chooseFolder = pickFolder ?? (async () => null)
+  const writeTextFile =
+    saveTextFile ??
+    (async () => {
+      throw new Error('Saving files is only available inside the Hermes desktop app.')
+    })
   const state = (): AppState => ({
     surface: 'desktop',
     conversations: store.summaries(),
@@ -72,6 +79,8 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder 
     listWorkspaceFiles: async (...args) => chat.listWorkspaceFiles(...args),
     readWorkspaceFile: async (...args) => chat.readWorkspaceFile(...args),
     listWorkspaceSkills: async (...args) => chat.listWorkspaceSkills(...args),
+    folderDiff: async (...args) => chat.folderDiff(...args),
+    saveTextFile: (...args) => writeTextFile(...args),
   }
 
   // Phones talk plain HTTP on the local network, so they only get what the chat needs.
