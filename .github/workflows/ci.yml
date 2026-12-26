@@ -20,7 +20,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npm test
+      - run: node scripts/ci-test.mjs
       - name: Start the real app
         run: npm run test:electron
       - name: Package the installer
