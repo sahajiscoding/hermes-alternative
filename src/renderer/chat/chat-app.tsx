@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { conversationToHtml, conversationToMarkdown } from '../../shared/export-chat'
 import { flushSync } from 'react-dom'
-import { ArrowLeftRight, Settings as SettingsIcon, X } from 'lucide-react'
-import type { Attachment, ChatMode, Conversation, ConversationSummary, ModelRef, ProviderId, ProviderState } from '../../shared/types'
+import { Settings as SettingsIcon } from 'lucide-react'
+import type { Attachment, ChatMode, ConversationSummary, ModelRef, ProviderId } from '../../shared/types'
 import type { Client } from '../client'
 import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -292,10 +292,6 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const spokenRef = useRef<string | null>(null)
   const [watchOn, setWatchOn] = useState(false)
   const [watchImage, setWatchImage] = useState<string | null>(null)
-  const [compareOn, setCompareOn] = useState(false)
-  const [compareModel, setCompareModel] = useState<ModelRef | null>(null)
-  const [comparePair, setComparePair] = useState<{ mine: string; twin: string } | null>(null)
-  const [compareOpen, setCompareOpen] = useState(false)
 
   const startListening = useCallback(() => {
     const scope = window as unknown as Record<string, unknown>
@@ -422,27 +418,6 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         })
         // The reader may have moved on to another chat in the meantime.
         setOpenId((current) => (current === openId ? id : current))
-        // Arena: the same message also goes to the second model, in its own chat.
-        const currentModel = requireModel()
-        if (
-          compareOn &&
-          compareModel &&
-          (compareModel.provider !== currentModel.provider || compareModel.id !== currentModel.id)
-        ) {
-          const twinModel = compareModel
-          void run(
-            (async () => {
-              const twinId = await client.send({
-                text,
-                attachments: attachments.length ? attachments : undefined,
-                model: twinModel,
-                mode,
-                workspace: openId ? (conversation?.workspace ?? undefined) : app.settings.workspace,
-              })
-              setComparePair({ mine: id, twin: twinId })
-            })(),
-          )
-        }
       })(),
     )
 
@@ -556,20 +531,6 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
 
   const draftKey = openId ?? 'new'
   const voiceSupported = 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window
-  const compareReady = comparePair
-    ? (() => {
-        const mine = app.conversations.find((entry) => entry.id === comparePair.mine)
-        const twin = app.conversations.find((entry) => entry.id === comparePair.twin)
-        return Boolean(mine && twin && !mine.busy && !twin.busy)
-      })()
-    : false
-  const keepCompare = (keepId: string, dropId: string) => {
-    setCompareOpen(false)
-    setComparePair(null)
-    setOpenId(keepId)
-    void run(client.deleteConversation(dropId))
-  }
-
   const composer = (
     <Composer
       key={draftKey}
@@ -581,9 +542,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
           ? 'Your PC isn’t reachable'
           : !model
             ? 'Choose a model first'
-            : compareOn && !compareModel
-              ? 'Pick the second model to compare'
-              : undefined
+            : undefined
       }
       mode={mode}
       onMode={setPickedMode}
@@ -602,8 +561,6 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       watchOn={watchOn}
       watchImage={watchImage}
       onWatchToggle={desktop ? setWatch : undefined}
-      compareOn={compareOn}
-      onCompareToggle={() => setCompareOn((on) => !on)}
       workspacePicker={
         <WorkspacePicker
           folder={folder}
@@ -615,29 +572,14 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         />
       }
       modelPicker={
-        compareOn ? (
-          <span className="flex items-center gap-1">
-            <ModelPicker
-              providers={app.providers}
-              openSignal={modelSignal}
-              value={model}
-              onChange={setPickedModel}
-              onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
-              onManage={desktop ? () => openSettings('models') : undefined}
-            />
-            <span className="text-xs font-medium text-muted">vs</span>
-            <ModelPicker providers={app.providers} value={compareModel} onChange={setCompareModel} />
-          </span>
-        ) : (
-          <ModelPicker
-            providers={app.providers}
-            openSignal={modelSignal}
-            value={model}
-            onChange={setPickedModel}
-            onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
-            onManage={desktop ? () => openSettings('models') : undefined}
-          />
-        )
+        <ModelPicker
+          providers={app.providers}
+          openSignal={modelSignal}
+          value={model}
+          onChange={setPickedModel}
+          onRefresh={desktop ? (provider) => void run(desktop.refreshModels(provider.id)) : undefined}
+          onManage={desktop ? () => openSettings('models') : undefined}
+        />
       }
     />
   )
@@ -749,40 +691,10 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 {problem}
               </Problem>
             )}
-            {comparePair && compareReady && !compareOpen && (
-              <div className="mb-2 flex items-center gap-2 rounded-xl border border-blue/30 bg-blue/10 px-3 py-2 text-sm">
-                <ArrowLeftRight className="size-4 shrink-0 text-blue" />
-                <span className="min-w-0 flex-1 truncate">Two models answered — compare them and keep the better one.</span>
-                <Button kind="primary" className="h-7" onClick={() => setCompareOpen(true)}>
-                  Compare
-                </Button>
-                <button
-                  type="button"
-                  aria-label="Dismiss comparison"
-                  onClick={() => setComparePair(null)}
-                  className="grid size-6 shrink-0 place-items-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink"
-                >
-                  <X className="size-3.5" />
-                </button>
-              </div>
-            )}
             {openId && composer}
           </div>
         </main>
       </div>
-
-      {comparePair && (
-        <CompareModal
-          client={client}
-          providers={app.providers}
-          pricing={app.settings.modelPricing}
-          showThinking={app.settings.showThinking}
-          pair={comparePair}
-          open={compareOpen}
-          onClose={() => setCompareOpen(false)}
-          onKeep={keepCompare}
-        />
-      )}
 
       <Modal
         title="Uncommitted changes"
@@ -891,78 +803,5 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         />
       )}
     </div>
-  )
-}
-
-/** Side-by-side answers from two models, with keep-the-winner buttons. */
-function CompareModal({ client, providers, pricing, showThinking, pair, open, onClose, onKeep }: {
-  client: Client
-  providers: ProviderState[]
-  pricing?: Record<string, { input: number; output: number }>
-  showThinking: boolean
-  pair: { mine: string; twin: string }
-  open: boolean
-  onClose: () => void
-  onKeep: (keepId: string, dropId: string) => void
-}) {
-  const [mine, setMine] = useState<Conversation | null>(null)
-  const [twin, setTwin] = useState<Conversation | null>(null)
-
-  useEffect(() => {
-    if (!open) return
-    let live = true
-    const load = async () => {
-      const [a, b] = await Promise.all([client.getConversation(pair.mine), client.getConversation(pair.twin)])
-      if (!live) return
-      if (a) setMine(a)
-      if (b) setTwin(b)
-    }
-    void load()
-    const timer = setInterval(() => void load(), 1500)
-    return () => {
-      live = false
-      clearInterval(timer)
-    }
-  }, [open, client, pair])
-
-  const column = (conv: Conversation | null, keepId: string, dropId: string) => {
-    const reply = conv ? [...conv.messages].reverse().find((message) => message.role === 'assistant') : undefined
-    return (
-      <div className="flex h-[54vh] min-w-0 flex-col overflow-hidden rounded-xl border border-line">
-        <div className="flex items-center gap-2 border-b border-line px-3 py-2">
-          <span className="min-w-0 flex-1 truncate text-sm font-medium">
-            {reply?.model ? modelName(reply.model, providers) : conv?.busy ? 'Answering…' : 'No answer yet'}
-          </span>
-          <Button kind="primary" className="h-7 shrink-0" disabled={!conv || conv.busy} onClick={() => onKeep(keepId, dropId)}>
-            Keep this
-          </Button>
-        </div>
-        <div className="flex min-h-0 flex-1 flex-col">
-          {conv ? (
-            <Thread
-              conversation={conv}
-              providers={providers}
-              showThinking={showThinking}
-              canApprove={false}
-              onEdit={async () => false}
-              onRetry={() => {}}
-              onApprove={() => {}}
-              pricing={pricing}
-            />
-          ) : (
-            <p className="p-4 text-sm text-muted">Loading…</p>
-          )}
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <Modal title="Compare answers" description="Both models got the same message. Keep the better answer — the other chat is deleted." open={open} onClose={onClose} className="max-w-5xl">
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        {column(mine, pair.mine, pair.twin)}
-        {column(twin, pair.twin, pair.mine)}
-      </div>
-    </Modal>
   )
 }
