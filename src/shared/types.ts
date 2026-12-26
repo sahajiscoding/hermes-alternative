@@ -79,7 +79,26 @@ export interface ToolStep {
   auto?: boolean
   /** A browser screenshot this step captured, as a data URL. Sent back to the model as an image. */
   image?: string
+  /**
+   * Set when the step waited (or would wait) for the user's approval. File
+   * tools are recognized by name in the renderer; MCP tools are dynamic, so
+   * the main process flags them here.
+   */
+  needsApproval?: boolean
 }
+
+/** A tool server the user configured under Settings → Tools. Runs as a local process. */
+export interface McpServerConfig {
+  id: string
+  name: string
+  command: string
+  args: string[]
+  env?: Record<string, string>
+  enabled: boolean
+}
+
+/** Where web_search looks things up. The key itself lives in the encrypted credential store. */
+export type SearchProvider = 'brave' | 'tavily'
 
 /** What a model charges per million tokens, in USD. Estimates only. */
 export interface PricePer1M {
@@ -194,6 +213,12 @@ export interface Settings {
   tasks?: ScheduledTask[]
   /** Per-model price overrides (USD per 1M tokens), keyed by model id, over the built-in estimates. */
   modelPricing?: Record<string, PricePer1M>
+  /** Tool servers (MCP) the user configured. Their tools join folder chats by name. */
+  mcpServers?: McpServerConfig[]
+  /** Which web search service `web_search` uses, when a key has been saved for it. */
+  webSearchProvider?: SearchProvider
+  /** True when a web search key is saved. The key itself is never in Settings. */
+  webSearchKeyReady?: boolean
 }
 
 export interface UpdateState {
@@ -285,6 +310,8 @@ export interface ChatApi {
   approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void>
   /** Turns plan (read-only) mode on or off for a chat. */
   setPlan(conversationId: string, plan: boolean): Promise<void>
+  /** Copies a chat up to and including one message, and opens the copy. Resolves with its id. */
+  forkConversation(conversationId: string, messageId: string): Promise<string>
 }
 
 /** Calls only the desktop window may make. */
@@ -324,6 +351,12 @@ export interface DesktopApi {
   folderDiff(folder: string): Promise<string>
   /** Asks where to save a text file, then writes it. Resolves false when cancelled. */
   saveTextFile(name: string, content: string): Promise<boolean>
+  /** Every chat as one JSON backup string, for saveTextFile. */
+  exportAllChats(): Promise<string>
+  /** Asks for a backup file and brings its chats back. Resolves with how many were imported. */
+  importChats(): Promise<number>
+  /** Saves (or clears, with an empty string) the web search API key. */
+  setWebSearchKey(key: string): Promise<void>
 }
 
 export const CHAT_METHODS = [
@@ -339,6 +372,7 @@ export const CHAT_METHODS = [
   'deleteConversation',
   'approveStep',
   'setPlan',
+  'forkConversation',
 ] as const satisfies readonly (keyof ChatApi)[]
 
 export const DESKTOP_METHODS = [
@@ -362,6 +396,9 @@ export const DESKTOP_METHODS = [
   'listWorkspaceSkills',
   'folderDiff',
   'saveTextFile',
+  'exportAllChats',
+  'importChats',
+  'setWebSearchKey',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

@@ -49,6 +49,8 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
     setPricingError(null)
     void call(() => desktop.updateSettings({ modelPricing: parsed as Settings['modelPricing'] }))
   }
+  const [searchKey, setSearchKey] = useState('')
+  const [backupNote, setBackupNote] = useState<string | null>(null)
   const changed = instructions !== settings.instructions
 
   return (
@@ -174,6 +176,88 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
           </div>
         </form>
       </div>
+
+      <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="web-search">
+          Web search
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          In a folder chat, Hermes can search the web before fetching pages — with a free Brave Search or Tavily key
+          of your own. The key is stored encrypted on this PC and never shown again. Every search asks first.
+        </p>
+        <div className="mt-3 flex max-w-md flex-wrap items-center gap-2">
+          <select
+            aria-label="Search provider"
+            value={settings.webSearchProvider ?? 'brave'}
+            onChange={(event) => void call(() => desktop.updateSettings({ webSearchProvider: event.target.value as Settings['webSearchProvider'] }))}
+            className={cn(fieldClass, 'h-9 w-36')}
+          >
+            <option value="brave">Brave Search</option>
+            <option value="tavily">Tavily</option>
+          </select>
+          <input
+            type="password"
+            aria-label="Web search API key"
+            value={searchKey}
+            onChange={(event) => setSearchKey(event.target.value)}
+            placeholder={settings.webSearchKeyReady ? 'Key saved — paste to replace' : 'API key'}
+            className={cn(fieldClass, 'h-9 min-w-44 flex-1 font-mono text-xs')}
+          />
+          <Button
+            kind="primary"
+            className="h-9"
+            disabled={!searchKey.trim() || busy}
+            onClick={() => void call(async () => { await desktop.setWebSearchKey(searchKey); setSearchKey('') })}
+          >
+            Save key
+          </Button>
+          {settings.webSearchKeyReady && (
+            <Button className="h-9" disabled={busy} onClick={() => void call(() => desktop.setWebSearchKey(''))}>
+              Forget key
+            </Button>
+          )}
+        </div>
+        <p className="mt-1.5 text-xs text-muted">
+          {settings.webSearchKeyReady ? 'A key is saved on this PC.' : 'No key saved — web_search will politely refuse until one is.'}
+        </p>
+      </div>
+
+      <Row
+        title="Chat backup"
+        detail={backupNote ?? 'Export every chat to one JSON file, or bring chats back from an earlier backup.'}
+      >
+        <div className="flex shrink-0 gap-2">
+          <Button
+            className="h-8"
+            disabled={busy}
+            onClick={() =>
+              void call(async () => {
+                const json = await desktop.exportAllChats()
+                const saved = await desktop.saveTextFile('hermes-chats-backup.json', json)
+                setBackupNote(saved ? 'Backup file saved.' : 'Export cancelled.')
+              })
+            }
+          >
+            Export backup
+          </Button>
+          <Button
+            className="h-8"
+            disabled={busy}
+            onClick={() =>
+              void call(async () => {
+                const count = await desktop.importChats()
+                setBackupNote(
+                  count > 0
+                    ? `Imported ${count} chat${count === 1 ? '' : 's'} — they are in your chat list now.`
+                    : 'Nothing imported — the file was cancelled or held no chats.',
+                )
+              })
+            }
+          >
+            Import backup
+          </Button>
+        </div>
+      </Row>
 
       <Row title="Chat history" detail={chats === 0 ? 'There are no chats on this PC.' : `${chats} ${chats === 1 ? 'chat' : 'chats'}, stored on this PC only.`}>
         <Button kind="danger" className="h-8" disabled={chats === 0} onClick={() => setConfirming(true)}>

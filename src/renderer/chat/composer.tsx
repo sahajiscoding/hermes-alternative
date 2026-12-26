@@ -85,6 +85,8 @@ export function Composer({
 }: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
+  /** Messages typed while a reply is running; sent one by one as each finishes. */
+  const [queued, setQueued] = useState<{ text: string; attachments: Attachment[] }[]>([])
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [attachError, setAttachError] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -297,7 +299,7 @@ export function Composer({
     input.current?.focus()
   }
 
-  const ready = (Boolean(text.trim()) || attachments.length > 0) && !busy && !blocked && !sending
+  const ready = (Boolean(text.trim()) || attachments.length > 0) && !blocked && !sending
   const send = async () => {
     // A message that is exactly a built-in command runs it instead of sending —
     // `/compact` then Enter works even with the menu closed.
@@ -311,6 +313,15 @@ export function Composer({
       return
     }
     if (!ready) return
+    // While Hermes is replying, the message waits its turn instead of being refused.
+    if (busy) {
+      setQueued((queue) => [...queue, { text: text.trim(), attachments }])
+      change('')
+      setAttachments([])
+      setMention(null)
+      setSlash(null)
+      return
+    }
     setSending(true)
     const sent = await onSend(text.trim(), attachments, plan)
     setSending(false)
@@ -322,6 +333,19 @@ export function Composer({
       setSlash(null)
     }
   }
+
+  useEffect(() => {
+    if (busy || sending || queued.length === 0) return
+    const [head, ...rest] = queued
+    setQueued(rest)
+    void (async () => {
+      setSending(true)
+      const sent = await onSend(head.text, head.attachments, plan)
+      setSending(false)
+      // A failed send goes back to the front of the queue rather than vanishing.
+      if (!sent) setQueued((queue) => [head, ...queue])
+    })()
+  }, [busy, sending, queued, onSend, plan])
 
   return (
     <form
@@ -483,6 +507,24 @@ export function Composer({
           )}
         </div>
       )}
+      {queued.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2" aria-label="Queued messages">
+          <span className="text-xs text-muted">Queued — sends when Hermes finishes:</span>
+          {queued.map((item, index) => (
+            <span key={index} className="inline-flex max-w-56 items-center gap-1.5 rounded-lg border border-dashed border-line bg-ground py-0.5 pr-1 pl-1.5 text-xs">
+              <span className="truncate">{item.text || `${item.attachments.length} file${item.attachments.length === 1 ? '' : 's'}`}</span>
+              <button
+                type="button"
+                aria-label="Remove queued message"
+                onClick={() => setQueued(queued.filter((_, at) => at !== index))}
+                className="grid size-5 shrink-0 place-items-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <X className="size-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-1.5 px-3 pt-1.5">
           {attachments.map((att, index) => (
@@ -568,7 +610,7 @@ export function Composer({
               <Mic className="size-4.5" />
             </button>
           )}
-          {busy ? (
+          {busy && (
             <button
               type="button"
               onClick={onStop}
@@ -578,12 +620,13 @@ export function Composer({
             >
               <Square className="size-3.5 fill-current" />
             </button>
-          ) : (
+          )}
+          {(!busy || ready) && (
             <button
               type="submit"
               disabled={!ready}
-              aria-label="Send"
-              title={blocked ?? 'Send'}
+              aria-label={busy ? 'Queue message' : 'Send'}
+              title={busy ? 'Queue it — sends when this reply finishes' : (blocked ?? 'Send')}
               className="grid size-9 place-items-center rounded-full bg-blue text-on-blue transition hover:brightness-110 active:scale-92 pointer-coarse:size-10 disabled:bg-hover disabled:text-muted"
             >
               <ArrowUp className="size-4.5" />

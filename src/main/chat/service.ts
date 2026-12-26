@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type {
@@ -21,7 +22,8 @@ import { openWorkspace, type Workspace } from '../agent/workspace.js'
 import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
 import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
-import type { BrowserDriver } from './browser.js'
+import type { BrowserDriver, ScreenDriver } from './browser.js'
+import { McpManager } from './mcp.js'
 import {
   ChatError,
   PROVIDERS,
@@ -71,7 +73,12 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     private readonly fetcher: Fetch = fetch,
     /** Drives the Hermes browser window for browser_* tools. Absent in tests that don't exercise it. */
     private readonly browser: BrowserDriver | null = null,
+    /** Sees the user's own windows/screens for app_screenshot. Same absent-in-tests rule. */
+    private readonly screen: ScreenDriver | null = null,
   ) {}
+
+  /** Configured MCP tool servers, started lazily on the first reply that can use them. */
+  private readonly mcp = new McpManager(() => this.store.settings.mcpServers ?? [])
 
   get busy(): boolean {
     return this.running.size > 0
@@ -250,6 +257,106 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     this.changed(conversation)
   }
 
+  /**
+   * A copy of a chat up to and including one message, so the original can
+   * carry on (or be edited) without taking the copy's future down with it.
+   */
+  async forkConversation(conversationId: string, messageId: string): Promise<string> {
+    const source = this.idle(conversationId)
+    const index = source.messages.findIndex((entry) => entry.id === messageId)
+    if (index < 0) throw new ChatError('That message is not in this chat.')
+    const now = Date.now()
+    const keepSummary = (source.compactedCount ?? 0) <= index + 1
+    const fork: Conversation = {
+      ...structuredClone(source),
+      id: crypto.randomUUID(),
+      pinned: false,
+      createdAt: now,
+      updatedAt: now,
+      busy: false,
+      messages: structuredClone(source.messages.slice(0, index + 1)),
+      summary: keepSummary ? source.summary : undefined,
+      compactedCount: keepSummary ? source.compactedCount : 0,
+    }
+    this.store.add(fork)
+    this.announce(fork)
+    return fork.id
+  }
+
+  /** Every chat as one JSON backup, for Settings → General → Export. */
+  async exportAllChats(): Promise<string> {
+    const conversations = this.store
+      .summaries()
+      .map((summary) => this.store.get(summary.id))
+      .filter((conversation): conversation is Conversation => Boolean(conversation))
+    return JSON.stringify(
+      { app: 'hermes-alternative', version: 1, exportedAt: new Date().toISOString(), conversations },
+      null,
+      2,
+    )
+  }
+
+  /** Brings chats back from a backup made by exportAllChats. Returns how many landed. */
+  async importChatsFrom(text: string): Promise<number> {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      throw new ChatError('That file is not a Hermes chat backup (it isn’t JSON).')
+    }
+    const list = (parsed as { conversations?: unknown })?.conversations
+    if (!Array.isArray(list)) throw new ChatError('That file doesn’t look like a Hermes chat backup.')
+    let count = 0
+    for (const raw of list.slice(0, 500)) {
+      const conv = raw as Partial<Conversation> | null
+      if (!conv || typeof conv !== 'object' || !Array.isArray(conv.messages)) continue
+      const messages = conv.messages.filter(
+        (entry) =>
+          entry && typeof entry.content === 'string' && (entry.role === 'user' || entry.role === 'assistant'),
+      )
+      if (!messages.length) continue
+      const copy: Conversation = {
+        id: crypto.randomUUID(),
+        title: typeof conv.title === 'string' && conv.title ? conv.title : 'Imported chat',
+        pinned: false,
+        createdAt: typeof conv.createdAt === 'number' ? conv.createdAt : Date.now(),
+        updatedAt: typeof conv.updatedAt === 'number' ? conv.updatedAt : Date.now(),
+        busy: false,
+        mode: conv.mode ?? 'standard',
+        messages: messages.map((entry) => ({
+          ...entry,
+          id: typeof entry.id === 'string' && entry.id ? entry.id : crypto.randomUUID(),
+          createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
+          attachments: sanitizeAttachments(entry.attachments),
+        })),
+        plan: conv.plan || undefined,
+        summary: typeof conv.summary === 'string' ? conv.summary : undefined,
+        compactedCount:
+          typeof conv.compactedCount === 'number' ? Math.min(conv.compactedCount, messages.length) : 0,
+        workspace: typeof conv.workspace === 'string' ? conv.workspace : null,
+      }
+      this.store.add(copy)
+      count++
+    }
+    if (count) this.emit({ type: 'conversations', conversations: this.store.summaries() })
+    return count
+  }
+
+  /** Saves or clears the web search key. The key itself never appears in Settings. */
+  async setWebSearchKey(key: string): Promise<void> {
+    const trimmed = key.trim()
+    this.credentials.setSecret('websearch', trimmed || null)
+    this.store.saveSettings({ webSearchKeyReady: Boolean(trimmed) })
+    this.emit({ type: 'settings', settings: this.store.settings })
+  }
+
+  /** What web_search should use right now, when the user has set a key up. */
+  private searchSetup(): { provider: 'brave' | 'tavily'; key: string } | undefined {
+    const key = this.credentials.getSecret('websearch')
+    if (!key) return undefined
+    return { provider: this.store.settings.webSearchProvider ?? 'brave', key }
+  }
+
   async deleteConversation(id: string): Promise<void> {
     this.running.get(id)?.abort()
     this.store.delete(id)
@@ -274,6 +381,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       this.store.save(conversation)
     }
     for (const controller of this.running.values()) controller.abort()
+    this.mcp.stopAll()
   }
 
   // --- The folder a chat works in ------------------------------------------
@@ -542,6 +650,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
       // Not every model will take tools. If one refuses them, carry on as a plain chat.
       let offerTools = workspace !== null
+      const mcpTools = offerTools && !conversation.plan ? await this.mcp.definitions() : []
 
       // Each round is one request. It ends when the model answers instead of asking for a tool.
       for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -555,7 +664,9 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
             maxOutput: this.cache.get(model.provider)?.models.find((entry) => entry.id === model.id)?.maxOutput,
             system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name, agentContextOf(workspace, this.store.settings.autoApprove, conversation)),
             messages: toWire([...history, answer]),
-            tools: offerTools ? (conversation.plan ? TOOLS.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : TOOLS) : undefined,
+            tools: offerTools
+              ? [...(conversation.plan ? TOOLS.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : TOOLS), ...mcpTools]
+              : undefined,
             signal: controller.signal,
           },
           this.fetcher,
@@ -645,6 +756,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       at: answer.content.length,
       status: 'waiting',
     }
+    step.needsApproval = PERMISSION_TOOLS.has(call.name) || this.mcp.has(call.name)
     ;(answer.steps ??= []).push(step)
     // Plan mode is enforced here, not just by what's offered: a call the
     // model invents anyway still doesn't touch anything.
@@ -661,8 +773,9 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       if (call.error) throw new ChatError(call.error)
       // Auto-approve trusts the agent outright; otherwise anything that touches
       // the PC waits here, and stopping counts as a refusal.
-      const auto = PERMISSION_TOOLS.has(call.name) && this.store.settings.autoApprove
-      if (PERMISSION_TOOLS.has(call.name) && !auto && !(await this.waitForUser(step, conversation, signal))) {
+      const needsPermission = PERMISSION_TOOLS.has(call.name) || this.mcp.has(call.name)
+      const auto = needsPermission && this.store.settings.autoApprove
+      if (needsPermission && !auto && !(await this.waitForUser(step, conversation, signal))) {
         step.status = 'rejected'
         step.result =
           call.name === 'run_command'
@@ -673,6 +786,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
                 ? 'The user did not allow this browser action. Ask what they would prefer, or carry on without the browser.'
                 : call.name === 'web_fetch'
                   ? 'The user did not allow this page to be fetched. Answer from what you already have.'
+                  : call.name.startsWith('mcp_')
+                    ? 'The user did not allow this tool-server call. Carry on without it, or ask what they would prefer.'
                   : 'The user did not allow this change. Ask what they would prefer, or answer without touching the file.'
         this.announce(conversation)
         return
@@ -706,10 +821,45 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       if (call.name.startsWith('browser_')) {
         step.status = 'running'
         this.announce(conversation)
-        const outcome = await this.browserTool(call)
+        const outcome = await this.browserTool(call, workspace)
         step.status = 'done'
         step.result = outcome.text
         if (outcome.image) step.image = outcome.image
+        this.announce(conversation)
+        return
+      }
+      if (this.mcp.has(call.name)) {
+        step.status = 'running'
+        this.announce(conversation)
+        const outcome = await this.mcp.call(call.name, call.input)
+        step.status = 'done'
+        step.result = outcome.text
+        if (outcome.image) step.image = outcome.image
+        this.announce(conversation)
+        return
+      }
+      if (call.name === 'app_screenshot') {
+        if (!this.screen) throw new ChatError('Looking at the screen is not available in this build.')
+        step.status = 'running'
+        this.announce(conversation)
+        const shot = await this.screen.screenshot(
+          typeof call.input.target === 'string' && call.input.target.trim() ? call.input.target : undefined,
+        )
+        step.status = 'done'
+        step.result = `A screenshot of “${shot.label}” is attached for you to look at.`
+        step.image = shot.image
+        this.announce(conversation)
+        return
+      }
+      if (call.name === 'create_image') {
+        step.status = 'running'
+        this.announce(conversation)
+        const model = answer.model ?? this.store.settings.model
+        if (!model) throw new ChatError('Choose a model first — image generation needs a provider.')
+        const outcome = await this.createImage(call, model)
+        step.status = 'done'
+        step.result = outcome.text
+        step.image = outcome.image
         this.announce(conversation)
         return
       }
@@ -720,7 +870,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         announced = now
         step.result = `$ ${String(call.input.command ?? '')}\n${output}`
         this.announce(conversation)
-      })
+      }, { search: this.searchSetup(), fetchFn: this.fetcher })
       step.status = 'done'
       step.result = outcome.result
       if (outcome.path !== undefined) step.path = outcome.path
@@ -733,9 +883,63 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     this.announce(conversation)
   }
 
+  /** Generates one image through the connected OpenAI-compatible provider. */
+  private async createImage(call: ToolCall, model: ModelRef): Promise<{ text: string; image: string }> {
+    const prompt = needText(call, 'prompt')
+    const provider = providerById(model.provider)
+    if (provider.protocol === 'anthropic') {
+      throw new ChatError(
+        'Claude models cannot generate images. Switch this chat to an OpenAI-compatible model (or name an image model from one) and try again.',
+      )
+    }
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials?.key) throw new ChatError(`Connect ${provider.name} in Settings to generate images.`)
+    const base = credentials.baseUrl || provider.defaultBaseUrl
+    const root = (provider.apiRoot?.(base) ?? base).replace(/\/+$/, '')
+    const imageModel =
+      String(call.input.model ?? '').trim() ||
+      (model.provider.startsWith('openrouter') ? 'openai/gpt-image-1' : 'gpt-image-1')
+    let response: Response
+    try {
+      response = await this.fetcher(`${root}/images/generations`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${credentials.key}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: imageModel, prompt, size: '1024x1024' }),
+      })
+    } catch (error) {
+      throw new ChatError(`Image generation could not be reached: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => '')).slice(0, 300)
+      throw new ChatError(`Image generation answered ${response.status}. ${detail}`.trim())
+    }
+    const data = (await response.json().catch(() => null)) as {
+      data?: { b64_json?: string; url?: string }[]
+    } | null
+    const first = data?.data?.[0]
+    let image: string | undefined
+    if (first?.b64_json) {
+      image = `data:image/png;base64,${first.b64_json}`
+    } else if (first?.url) {
+      const fetched = await this.fetcher(first.url).catch(() => null)
+      if (fetched?.ok) {
+        const bytes = Buffer.from(await fetched.arrayBuffer())
+        image = `data:image/png;base64,${bytes.toString('base64')}`
+      }
+    }
+    if (!image) throw new ChatError('The image provider answered, but sent no image back.')
+    if (image.length > 3_200_000) throw new ChatError('The generated image was too large to attach to the chat.')
+    return { text: `Created an image (“${prompt.slice(0, 120)}”) with ${imageModel}.`, image }
+  }
+
   /** Runs one browser_* tool against the Hermes browser window. Screenshots come back as images too. */
-  private async browserTool(call: ToolCall): Promise<{ text: string; image?: string }> {
+  private async browserTool(
+    call: ToolCall,
+    workspace: Workspace | null,
+  ): Promise<{ text: string; image?: string }> {
     if (!this.browser) throw new ChatError('The Hermes browser is not available in this build.')
+    // Downloads land in the chat's folder — never somewhere the user didn't pick.
+    this.browser.setDownloadFolder(workspace ? path.join(workspace.root, '.hermes', 'downloads') : null)
     const input = call.input
     switch (call.name) {
       case 'browser_open':

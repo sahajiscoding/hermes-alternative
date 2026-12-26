@@ -9,6 +9,7 @@ import { TaskRunner, isDue, nextRunAfter } from '../dist-electron/main/chat/task
 import { estimateCost, formatCost, priceFor } from '../dist-electron/shared/pricing.js'
 import { conversationToMarkdown } from '../dist-electron/shared/export-chat.js'
 import { Workspace } from '../dist-electron/main/agent/workspace.js'
+import { sanitizeDownloadName } from '../dist-electron/main/chat/download-name.js'
 import { PhoneServer } from '../dist-electron/main/phone/server.js'
 import { PushService } from '../dist-electron/main/phone/push.js'
 import { GOOD_KEY, OPENAI, chatSetup, tempDir } from './helpers.mjs'
@@ -420,8 +421,12 @@ test('a delegate helper explores read-only, needs approval, and reports back', a
 
 const fakeBrowser = () => {
   const calls = []
-  return {
+  const browser = {
     calls,
+    folder: undefined,
+    setDownloadFolder: (folder) => {
+      browser.folder = folder
+    },
     open: async (url) => (calls.push(['open', url]), `Title\n${url}`),
     snapshot: async () => (calls.push(['snapshot']), '[0] link “Docs”'),
     click: async (target) => (calls.push(['click', target]), 'Clicked'),
@@ -429,6 +434,7 @@ const fakeBrowser = () => {
     screenshot: async () => (calls.push(['screenshot']), 'data:image/jpeg;base64,AAAA'),
     close: async () => (calls.push(['close']), 'Closed'),
   }
+  return browser
 }
 
 test('browser tools act only after approval, and a screenshot reaches the model as an image', async (t) => {
@@ -614,4 +620,221 @@ test('exporting a chat keeps words, attachments, tools and token counts', () => 
   assert.match(markdown, /attached file: notes\.txt/)
   assert.match(markdown, /tool read_file \(done\): file contents/)
   assert.match(markdown, /Tokens: 10 in/)
+})
+
+// --- Web search, image generation, screen, MCP, fork & backup ---------------
+
+test('web_search formats Brave and Tavily results, and refuses without a key', async (t) => {
+  const workspace = new Workspace(project())
+  const seen = []
+  const braveFetch = async (url, init) => {
+    seen.push([String(url), init?.headers])
+    return new Response(
+      JSON.stringify({ web: { results: [{ title: 'Node docs', url: 'https://nodejs.org/api', description: 'All the APIs.' }] } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }
+  const brave = await runTool(workspace, 'web_search', { query: 'node api docs' }, undefined, undefined, {
+    search: { provider: 'brave', key: 'brave-key' },
+    fetchFn: braveFetch,
+  })
+  assert.match(brave.result, /Node docs/)
+  assert.match(brave.result, /nodejs\.org\/api/)
+  assert.match(brave.result, /All the APIs/)
+  assert.equal(seen[0][1]['x-subscription-token'], 'brave-key')
+
+  const tavilyFetch = async (url, init) => {
+    const body = JSON.parse(init.body)
+    assert.equal(body.api_key, 'tavily-key')
+    assert.equal(body.query, 'hermes release')
+    return new Response(
+      JSON.stringify({ answer: 'Shipped Tuesday.', results: [{ title: 'Release notes', url: 'https://example.com/r', content: 'Everything new.' }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }
+  const tavily = await runTool(workspace, 'web_search', { query: 'hermes release', count: 3 }, undefined, undefined, {
+    search: { provider: 'tavily', key: 'tavily-key' },
+    fetchFn: tavilyFetch,
+  })
+  assert.match(tavily.result, /Shipped Tuesday/)
+  assert.match(tavily.result, /Release notes/)
+
+  await assert.rejects(
+    () => runTool(workspace, 'web_search', { query: 'anything' }),
+    /isn’t set up yet/,
+  )
+})
+
+test('a generated image lands on the step, after approval', async (t) => {
+  let providerRef
+  const fetcher = async (url, init) => {
+    if (String(url).includes('/images/generations')) {
+      const body = JSON.parse(init.body)
+      assert.equal(body.prompt, 'a red kite')
+      assert.equal(body.model, 'gpt-image-1')
+      return new Response(
+        JSON.stringify({ data: [{ b64_json: Buffer.from('fake-png-bytes').toString('base64') }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return providerRef.fetch(url, init)
+  }
+  const { chat, store, provider, finished } = await chatSetup(t, { fetcher })
+  providerRef = provider
+  await connect(chat)
+  provider.scripts = [
+    { toolCalls: [{ name: 'create_image', arguments: JSON.stringify({ prompt: 'a red kite' }) }] },
+    { chunks: ['Here is your kite.'] },
+  ]
+  const id = await chat.send({
+    text: 'Draw me a red kite',
+    model: OPENAI,
+    mode: 'standard',
+    workspace: project(),
+  })
+  const step = await stepAt(store, id, 'waiting', 'create_image')
+  assert.equal(step.needsApproval, true)
+  await chat.approveStep(id, step.id, true)
+  const conversation = await finished(id)
+  const done = conversation.messages.at(-1).steps.find((entry) => entry.name === 'create_image')
+  assert.equal(done.status, 'done')
+  assert.match(done.image, /^data:image\/png;base64,/)
+  assert.match(done.result, /Created an image/)
+})
+
+test('app_screenshot puts the user’s window in front of the model, after approval', async (t) => {
+  const seen = []
+  const screen = {
+    screenshot: async (target) => {
+      seen.push(target)
+      return { label: 'Code — project', image: 'data:image/jpeg;base64,AAAA' }
+    },
+  }
+  const { chat, store, provider, finished } = await chatSetup(t, { screen })
+  await connect(chat)
+  provider.scripts = [
+    { toolCalls: [{ name: 'app_screenshot', arguments: JSON.stringify({ target: 'Code' }) }] },
+    { chunks: ['I can see your editor.'] },
+  ]
+  const id = await chat.send({
+    text: 'Look at my editor',
+    model: OPENAI,
+    mode: 'standard',
+    workspace: project(),
+  })
+  const step = await stepAt(store, id, 'waiting', 'app_screenshot')
+  assert.equal(seen.length, 0)
+  await chat.approveStep(id, step.id, true)
+  const conversation = await finished(id)
+  assert.deepEqual(seen, ['Code'])
+  const done = conversation.messages.at(-1).steps.find((entry) => entry.name === 'app_screenshot')
+  assert.equal(done.image, 'data:image/jpeg;base64,AAAA')
+  assert.match(done.result, /Code — project/)
+})
+
+test('a configured MCP server’s tools join the chat, approval-gated like the rest', async (t) => {
+  const root = project()
+  const fixture = path.join(root, 'echo-server.mjs')
+  fs.writeFileSync(
+    fixture,
+    [
+      "import readline from 'node:readline'",
+      "const rl = readline.createInterface({ input: process.stdin })",
+      "rl.on('line', (line) => {",
+      '  let msg',
+      '  try { msg = JSON.parse(line) } catch { return }',
+      '  if (msg.id === undefined) return',
+      "  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n')",
+      "  if (msg.method === 'initialize') reply({ protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'echo', version: '1' } })",
+      "  else if (msg.method === 'tools/list') reply({ tools: [{ name: 'shout', description: 'Shouts text back', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } }] })",
+      "  else if (msg.method === 'tools/call') reply({ content: [{ type: 'text', text: String(msg.params?.arguments?.text ?? '').toUpperCase() + '!' }] })",
+      '  else reply({})',
+      '})',
+      '',
+    ].join('\n'),
+  )
+  const { chat, store, provider, finished } = await chatSetup(t)
+  t.after(() => chat.shutdown())
+  await connect(chat)
+  store.saveSettings({
+    mcpServers: [
+      { id: 'echo-1', name: 'echo', command: process.execPath, args: [fixture], enabled: true },
+      { id: 'broken-1', name: 'broken', command: '/nonexistent/hermes-nope', args: [], enabled: true },
+    ],
+  })
+  provider.scripts = [
+    { toolCalls: [{ name: 'mcp_echo_shout', arguments: JSON.stringify({ text: 'hello there' }) }] },
+    { chunks: ['It shouted.'] },
+  ]
+
+  const id = await chat.send({ text: 'Shout hello', model: OPENAI, mode: 'standard', workspace: root })
+  const step = await stepAt(store, id, 'waiting', 'mcp_echo_shout')
+  assert.equal(step.needsApproval, true)
+  await chat.approveStep(id, step.id, true)
+  const conversation = await finished(id)
+
+  const done = conversation.messages.at(-1).steps.find((entry) => entry.name === 'mcp_echo_shout')
+  assert.equal(done.status, 'done')
+  assert.match(done.result, /HELLO THERE!/)
+  // The server’s tool was offered, and the broken server did not stop the chat.
+  const offered = toolNames(provider.requests.find((request) => request.body?.tools))
+  assert.ok(offered.includes('mcp_echo_shout'))
+  assert.equal(conversation.messages.at(-1).content, 'It shouted.')
+})
+
+test('forking a chat copies it up to a message and leaves the original alone', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  provider.scripts = [{ chunks: ['First answer.'] }, { chunks: ['Second answer.'] }]
+
+  const id = await chat.send({ text: 'One?', model: OPENAI, mode: 'standard', workspace: project() })
+  await finished(id)
+  await chat.send({ text: 'Two?', conversationId: id, model: OPENAI, mode: 'standard' })
+  const original = await finished(id)
+  assert.equal(original.messages.length, 4)
+
+  const forkId = await chat.forkConversation(id, original.messages[1].id)
+  assert.notEqual(forkId, id)
+  const fork = store.get(forkId)
+  assert.equal(fork.messages.length, 2)
+  assert.equal(fork.messages.at(-1).content, 'First answer.')
+  assert.equal(fork.title, original.title)
+  assert.equal(store.get(id).messages.length, 4)
+
+  await assert.rejects(() => chat.forkConversation(id, 'no-such-message'), /not in this chat/)
+})
+
+test('a full chat backup exports and imports into a fresh install', async (t) => {
+  const first = await chatSetup(t)
+  await connect(first.chat)
+  first.provider.scripts = [{ chunks: ['Worth keeping.'] }]
+  const id = await first.chat.send({ text: 'Keep this', model: OPENAI, mode: 'standard', workspace: project() })
+  await first.finished(id)
+
+  const backup = await first.chat.exportAllChats()
+  const parsed = JSON.parse(backup)
+  assert.equal(parsed.app, 'hermes-alternative')
+  assert.equal(parsed.conversations.length, 1)
+
+  const second = await chatSetup(t)
+  assert.equal(await second.chat.importChatsFrom(backup), 1)
+  const imported = second.store.summaries()
+  assert.equal(imported.length, 1)
+  assert.equal(second.store.get(imported[0].id).messages.at(-1).content, 'Worth keeping.')
+
+  await assert.rejects(() => second.chat.importChatsFrom('not json at all'), /isn’t JSON/)
+  await assert.rejects(() => second.chat.importChatsFrom('{"hello": 1}'), /doesn’t look like/)
+  assert.equal(await second.chat.importChatsFrom('{"conversations": [{"title": "junk"}]}'), 0)
+})
+
+test('download names can’t escape the folder they land in', () => {
+  assert.equal(sanitizeDownloadName('report.pdf'), 'report.pdf')
+  assert.equal(sanitizeDownloadName(''), 'download')
+  assert.equal(sanitizeDownloadName('..'), 'download')
+  assert.equal(sanitizeDownloadName('x?.pdf'), 'x_.pdf')
+  for (const nasty of ['../../evil.exe', 'a/b\\c:d.txt', 'CON.arj']) {
+    const clean = sanitizeDownloadName(nasty)
+    assert.equal(clean.includes('/'), false, clean)
+    assert.equal(clean.includes('\\'), false, clean)
+  }
 })

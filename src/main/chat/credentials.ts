@@ -53,4 +53,14 @@ export class CredentialStore {
     delete this.saved[provider]
     writeJson(this.file, this.saved)
   }
+
+  /** A named secret that is not a provider key (the web search key), in the same encrypted store. */
+  getSecret(name: string): string | null {
+    return this.get(name as ProviderId)?.key ?? null
+  }
+
+  setSecret(name: string, key: string | null): void {
+    if (!key) this.remove(name as ProviderId)
+    else this.set(name as ProviderId, { key })
+  }
 }

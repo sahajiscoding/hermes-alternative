@@ -1,5 +1,5 @@
 import { memo, useDeferredValue, useEffect, useMemo, useState } from 'react'
-import { Check, Copy, FileText, FolderDown, Pencil, RotateCcw, Square, Volume2 } from 'lucide-react'
+import { Check, Copy, FileText, FolderDown, GitFork, Pencil, RotateCcw, Square, Volume2 } from 'lucide-react'
 import { extractArtifacts } from '../../shared/artifacts'
 import { estimateCost, formatCost } from '../../shared/pricing'
 import type { ArtifactFile, ChatMessage, PricePer1M, ToolStep } from '../../shared/types'
@@ -28,12 +28,15 @@ export const UserMessage = memo(function UserMessage({
   fresh,
   canEdit,
   onEdit,
+  onFork,
 }: {
   message: ChatMessage
   /** Just sent, as opposed to loaded from an earlier chat. */
   fresh: boolean
   canEdit: boolean
   onEdit: (id: string, text: string) => Promise<boolean>
+  /** Branch a copy of the chat from this message onward. Absent while a reply is running. */
+  onFork?: (id: string) => void
 }) {
   const [draft, setDraft] = useState<string | null>(null)
 
@@ -76,6 +79,11 @@ export const UserMessage = memo(function UserMessage({
             <Pencil />
           </IconButton>
         )}
+        {onFork && (
+          <IconButton label="Fork chat from here" onClick={() => onFork(message.id)}>
+            <GitFork />
+          </IconButton>
+        )}
       </div>
       <div className="max-w-[85%] rounded-2xl rounded-br-md bg-tint px-4 py-2.5 leading-relaxed whitespace-pre-wrap wrap-anywhere">
         {message.attachments && message.attachments.length > 0 && (
@@ -109,6 +117,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   onApprove,
   onUndo,
   onSaveFiles,
+  onFork,
   pricing,
 }: {
   message: ChatMessage
@@ -119,6 +128,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   /** False on phones, which can’t reach the files on the PC. */
   canApprove: boolean
   onRetry?: () => void
+  /** Branch a copy of the chat ending at this reply. Absent while a reply is running. */
+  onFork?: () => void
   onApprove?: (stepId: string, approve: boolean) => void
   onUndo?: (stepId: string) => void
   /** Ask where this reply’s files should live, then save them there. Absent on phones. */
@@ -211,6 +222,11 @@ export const AssistantMessage = memo(function AssistantMessage({
           {onRetry && (
             <IconButton label="Try again" onClick={onRetry}>
               <RotateCcw />
+            </IconButton>
+          )}
+          {onFork && (
+            <IconButton label="Fork chat from here" onClick={onFork}>
+              <GitFork />
             </IconButton>
           )}
         </div>
