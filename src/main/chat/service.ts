@@ -34,7 +34,7 @@ import type {
   TerminalSessionInfo,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
-import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
+import { CHANGES_FILES, NO_FOLDER_TOOLS, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
 import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
 import type { BrowserDriver, ScreenDriver } from './browser.js'
@@ -1818,10 +1818,20 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       await this.maybeCompact(conversation, model, controller.signal)
 
       // Not every model will take tools. If one refuses them, carry on as a plain chat.
-      let offerTools = workspace !== null
+      // A folder chat gets the full toolbox; a folder-less desktop chat still gets
+      // the web tools, which need no folder. Phones get nothing at all.
+      const folderTools = workspace !== null
+      let offerTools = folderTools || surface === 'desktop'
       const profile = workspace ? this.folderProfileFor(workspace.root) : 'normal'
       const readOnlyMode = conversation.plan || profile === 'readonly'
-      const mcpTools = offerTools && !readOnlyMode ? await this.mcp.definitions() : []
+      const mcpTools = folderTools && !readOnlyMode ? await this.mcp.definitions() : []
+      const offeredTools = folderTools
+        ? readOnlyMode
+          ? TOOLS.filter((tool) => READ_ONLY_TOOLS.has(tool.name))
+          : TOOLS
+        : TOOLS.filter(
+            (tool) => NO_FOLDER_TOOLS.has(tool.name) && (!readOnlyMode || READ_ONLY_TOOLS.has(tool.name)),
+          )
 
       // Each round is one request. It ends when the model answers instead of asking for a tool.
       for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -1849,9 +1859,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
               agentContextOf(workspace, this.store.settings.autoApprove, conversation, await this.memoryPrompt([...history].reverse().find((m) => m.role === 'user')?.content ?? '')),
             ),
             messages: toWire([...history, answer]),
-            tools: offerTools
-              ? [...(readOnlyMode ? TOOLS.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : TOOLS), ...mcpTools]
-              : undefined,
+            tools: offerTools ? [...offeredTools, ...mcpTools] : undefined,
             signal: controller.signal,
           },
           this.fetcher,
@@ -1908,7 +1916,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         flush()
 
         if (!offerTools || calls.length === 0) break
-        for (const call of calls) await this.useTool(workspace!, conversation, answer, call, controller.signal)
+        for (const call of calls) await this.useTool(workspace, conversation, answer, call, controller.signal)
       }
       // Twelve rounds of tools and still nothing to read is a failure, not an answer.
       if (!answer.content.trim() && !answer.steps?.length) {
@@ -2036,7 +2044,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
   /** Runs one tool the model asked for. A change to a file waits for the user first. */
   private async useTool(
-    workspace: Workspace,
+    workspace: Workspace | null,
     conversation: Conversation,
     answer: ChatMessage,
     call: ToolCall,
@@ -2059,8 +2067,16 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       this.announce(conversation)
       return
     }
+    // A chat with no folder can read the web, but a tool that needs the
+    // folder's boundaries is still refused — even if the model invents it.
+    if (!workspace && !NO_FOLDER_TOOLS.has(call.name)) {
+      step.status = 'failed'
+      step.result = 'That needs a folder — pick one with the folder button, and this chat can do it.'
+      this.announce(conversation)
+      return
+    }
     // A read-only folder profile (Settings → General) refuses writes and commands the same way.
-    const profile = this.folderProfileFor(workspace.root)
+    const profile = workspace ? this.folderProfileFor(workspace.root) : 'normal'
     if (profile === 'readonly' && !READ_ONLY_TOOLS.has(call.name)) {
       step.status = 'failed'
       step.result =
@@ -2068,7 +2084,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       this.announce(conversation)
       return
     }
-    if (CHANGES_FILES.has(call.name)) this.lookBefore(workspace, step, call)
+    if (workspace && CHANGES_FILES.has(call.name)) this.lookBefore(workspace, step, call)
     this.announce(conversation)
 
     try {
@@ -2121,6 +2137,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         if (!task) throw new ChatError('delegate needs a “task” describing what the helper should look into.')
         const model = answer.model ?? this.store.settings.model
         if (!model) throw new ChatError('Choose a model first — the helper needs one.')
+        if (!workspace) throw new ChatError('delegate needs a folder — pick one with the folder button, and the helper can look there.')
         const lines: string[] = [`Helper: ${task}`]
         step.result = lines.join('\n')
         const summary = await this.runSubagent(workspace, model, task, signal, (line) => {
@@ -2141,6 +2158,7 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         if (!goal) throw new ChatError('orchestrate needs a “goal” describing what the workers should achieve together.')
         const model = answer.model ?? this.store.settings.model
         if (!model) throw new ChatError('Choose a model first — the workers need one.')
+        if (!workspace) throw new ChatError('orchestrate needs a folder — pick one with the folder button, and the workers can work there.')
         const given = Array.isArray(call.input.tasks)
           ? call.input.tasks.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).map((t) => t.trim()).slice(0, 6)
           : []

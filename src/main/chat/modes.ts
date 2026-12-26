@@ -80,6 +80,7 @@ export function systemPrompt(mode: ChatMode, instructions: string, folder?: stri
     ].join(' '),
     !folder && [
       'This chat has no folder yet, so you cannot read or change files or run commands.',
+      'You can still reach the outside world: web_fetch reads a page as text, web_search finds pages when the user has a search key in Settings, and the browser tools open and work a real page in the Hermes browser window. Every one of these waits for the user’s approval, so say what you are about to read and ask.',
       'If the user asks you to build or create something, open with one line saying what you are building, then write each file complete in its own fenced code block with the file’s path as the first word of the info string (for example: ts src/app.ts), then ask where they would like it saved. The app offers to save those files the moment they pick a folder, and from then on this chat can work in it directly.',
       'If they need work on an existing project, say plainly that picking a folder gives you hands — the folder button sits beside the message box.',
       ...(context?.plan

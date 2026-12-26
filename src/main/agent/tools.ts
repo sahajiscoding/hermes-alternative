@@ -8,7 +8,9 @@ import { semanticSearch, type Embedder } from './semantic.js'
 import { MEMORY_PATH, SKILLS_DIR, skillSlug, type Change, type Workspace } from './workspace.js'
 
 /**
- * Offered to every model that answers a chat with a folder. Nothing else is.
+ * Offered to every model that answers a desktop chat. A chat with a folder
+ * gets all of them; a chat with no folder still gets the web tools, which
+ * need no folder. Phones get none.
  *
  * The shape follows the coding agents this app learned from — Claude Code's
  * read/glob/grep/bash/edit and plan, OpenCode's permission modes, and
@@ -532,6 +534,24 @@ export const READ_ONLY_TOOLS = new Set([
 export const CHANGES_FILES = new Set(['write_file', 'edit_file', 'save_memory', 'create_skill'])
 
 /**
+ * The tools that need no folder: reading the outside world, working the
+ * Hermes browser, and keeping a todo list. A chat that hasn't picked a
+ * folder can still do all of these — every call that touches the outside
+ * world still waits for the user's approval.
+ */
+export const NO_FOLDER_TOOLS = new Set([
+  'update_todos',
+  'web_fetch',
+  'web_search',
+  'browser_open',
+  'browser_snapshot',
+  'browser_click',
+  'browser_type',
+  'browser_screenshot',
+  'browser_close',
+])
+
+/**
  * Everything that touches the PC or the outside world, and so waits for the
  * user — unless auto-approve is on. browser_snapshot is the one exception:
  * it only reads the page the user is already watching in the Hermes window.
@@ -591,13 +611,31 @@ export interface RunToolDeps {
 }
 
 export async function runTool(
-  workspace: Workspace,
+  workspace: Workspace | null,
   name: string,
   input: Record<string, unknown>,
   signal?: AbortSignal,
   onOutput?: (outputSoFar: string) => void,
   deps?: RunToolDeps,
 ): Promise<ToolOutcome> {
+  // A chat with no folder can still read the web; everything else needs the
+  // folder's boundaries, so a call that reaches here without one is refused.
+  // Handling the folder-less tools up front also narrows `workspace` to a
+  // real folder for everything below.
+  if (!workspace) {
+    if (name === 'web_fetch') {
+      return { result: await fetchPageText(need(input.url, 'url')) }
+    }
+    if (name === 'web_search') {
+      return { result: await searchWeb(need(input.query, 'query'), input.count, deps) }
+    }
+    if (name === 'update_todos') {
+      const todos = readTodos(input.todos)
+      const lines = todos.map((todo) => `${todo.status === 'done' ? '[done]' : todo.status === 'in_progress' ? '[in progress]' : '[pending]'} ${todo.content}`)
+      return { result: `Plan updated.\n${lines.join('\n')}` }
+    }
+    throw new ChatError('That needs a folder — pick one with the folder button and this chat can do it.')
+  }
   if (name === 'list_files') {
     const entries = workspace.list(input.path)
     if (entries.length === 0) return { path: String(input.path ?? '.'), result: 'That folder is empty.' }
