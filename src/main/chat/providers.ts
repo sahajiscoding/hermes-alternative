@@ -270,8 +270,12 @@ export async function listModels(
     .map(({ id, name, maxOutput }) => ({ id, name: name || id, ...(maxOutput && { maxOutput }) }))
 }
 
+export type WirePart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mediaType: string; data: string }
+
 export type WireMessage =
-  | { role: 'user'; content: string }
+  | { role: 'user'; content: string | WirePart[] }
   | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }
   | { role: 'tool'; toolCallId: string; content: string }
 
@@ -290,6 +294,7 @@ export type ReplyChunk =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string }
   | { kind: 'toolCall'; call: ToolCall }
+  | { kind: 'usage'; input?: number; output?: number }
 
 /**
  * Yields reply text, thinking and finished tool calls, in the order they arrive.
@@ -336,6 +341,9 @@ export async function* streamReply(
     }
 
     if (anthropic) {
+      if (event.type === 'message_start' && typeof event.message?.usage?.input_tokens === 'number') {
+        yield { kind: 'usage', input: event.message.usage.input_tokens }
+      }
       if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
         openBlock = { id: event.content_block.id, name: event.content_block.name, args: '' }
       }
@@ -350,10 +358,14 @@ export async function* streamReply(
         openBlock = null
       }
       if (event.type === 'message_delta') {
+        if (typeof event.usage?.output_tokens === 'number') yield { kind: 'usage', output: event.usage.output_tokens }
         if (event.delta?.stop_reason === 'max_tokens') cutOff = 'length'
         if (event.delta?.stop_reason === 'refusal') throw new ChatError('The model declined to answer this.')
       }
     } else {
+      if (event.usage?.prompt_tokens != null || event.usage?.completion_tokens != null) {
+        yield { kind: 'usage', input: event.usage?.prompt_tokens, output: event.usage?.completion_tokens }
+      }
       const choice = event.choices?.[0]
       const delta = choice?.delta
       if (delta?.content) yield { kind: 'text', text: delta.content }
@@ -417,10 +429,11 @@ function openAiBody(input: StreamRequest): Record<string, unknown> {
             })),
           }
         }
-        return { role: message.role, content: message.content }
+        return { role: message.role, content: openAiContent(message.content) }
       }),
     ],
     stream: true,
+    stream_options: { include_usage: true },
     ...(input.tools?.length && {
       tools: input.tools.map(({ name, description, parameters }) => ({
         type: 'function',
@@ -449,7 +462,7 @@ function anthropicBody(input: StreamRequest): Record<string, unknown> {
         ],
       })
     } else {
-      messages.push({ role: message.role, content: message.content })
+      messages.push({ role: message.role, content: anthropicContent(message.content) })
     }
   }
   return {
@@ -481,4 +494,23 @@ export async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator
     }
   }
   if (buffer.startsWith('data:')) yield buffer.slice(5).trim()
+}
+
+/** Neutral parts become each provider's image shape. */
+function openAiContent(content: string | WirePart[]): unknown {
+  if (typeof content === 'string') return content
+  return content.map((part) =>
+    part.type === 'text'
+      ? { type: 'text', text: part.text }
+      : { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${part.data}` } },
+  )
+}
+
+function anthropicContent(content: string | WirePart[]): unknown {
+  if (typeof content === 'string') return content
+  return content.map((part) =>
+    part.type === 'text'
+      ? { type: 'text', text: part.text }
+      : { type: 'image', source: { type: 'base64', media_type: part.mediaType, data: part.data } },
+  )
 }

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import type {
   AppEvent,
+  Attachment,
   ArtifactFile,
   ChatApi,
   ChatMessage,
@@ -14,7 +15,7 @@ import type {
   ToolStep,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
-import { CHANGES_FILES, PERMISSION_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
+import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
 import type { CredentialStore } from './credentials.js'
 import { systemPrompt } from './modes.js'
 import {
@@ -27,6 +28,7 @@ import {
   type Fetch,
   type ToolCall,
   type WireMessage,
+  type WirePart,
 } from './providers.js'
 import type { ChatStore } from './store.js'
 
@@ -34,6 +36,9 @@ import type { ChatStore } from './store.js'
 const FLUSH_MS = 40
 /** How many times a model may use its tools before it has to answer. */
 const MAX_ROUNDS = 12
+/** Roughly 30k tokens of uncovered history triggers an automatic compaction. */
+const COMPACT_CHARS = 120_000
+const KEEP_TAIL = 4
 
 /** Phones may chat, but they may never touch the files on this PC. */
 export type Surface = 'desktop' | 'phone'
@@ -155,7 +160,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
   async send(input: SendInput, surface: Surface = 'desktop'): Promise<string> {
     const text = input.text.trim()
-    if (!text) throw new ChatError('Write a message first.')
+    const attachments = sanitizeAttachments(input.attachments)
+    if (!text && attachments.length === 0) throw new ChatError('Write a message first.')
 
     let conversation: Conversation
     if (input.conversationId) {
@@ -172,11 +178,14 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         messages: [],
         busy: false,
         workspace: surface === 'desktop' ? (input.workspace ?? null) : null,
+        plan: Boolean(input.plan),
       }
       this.store.add(conversation)
     }
     conversation.mode = input.mode
-    conversation.messages.push(message('user', text))
+    const user = message('user', text)
+    if (attachments.length) user.attachments = attachments
+    conversation.messages.push(user)
     this.store.saveSettings({ model: input.model, mode: input.mode })
     this.emit({ type: 'settings', settings: this.store.settings })
     this.reply(conversation, input.model, surface)
@@ -221,6 +230,13 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   async setPinned(id: string, pinned: boolean): Promise<void> {
     const conversation = this.require(id)
     conversation.pinned = pinned
+    this.changed(conversation)
+  }
+
+  /** Plan mode is read-only: the model may explore and propose, never write or run. */
+  async setPlan(conversationId: string, plan: boolean): Promise<void> {
+    const conversation = this.idle(conversationId)
+    conversation.plan = Boolean(plan)
     this.changed(conversation)
   }
 
@@ -275,6 +291,99 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     const answer = this.approvals.get(stepId)
     if (!answer) throw new ChatError('That change isn’t waiting for an answer any more.')
     answer(approve)
+  }
+
+  /** Paths inside a folder, for @-mentions. Refuses folders that can't be opened. */
+  listWorkspaceFiles(folder: string): string[] {
+    return openWorkspace(folder).glob('**/*')
+  }
+
+  /** One file's contents for an @-mention, capped. Paths outside the folder are refused. */
+  readWorkspaceFile(folder: string, path: string): string {
+    return openWorkspace(folder).read(path).slice(0, 30_000)
+  }
+
+  /** Folds the older turns into a summary, on demand from the chat menu. */
+  async compactConversation(id: string): Promise<void> {
+    const conversation = this.idle(id)
+    const model = [...conversation.messages].reverse().find((entry) => entry.model)?.model ?? this.store.settings.model
+    if (!model) throw new ChatError('Choose a model first — compaction needs one to do the summarising.')
+    const controller = new AbortController()
+    this.running.set(id, controller)
+    conversation.busy = true
+    this.store.save(conversation)
+    this.announce(conversation)
+    try {
+      const folded = await this.foldIntoSummary(conversation, model, controller.signal, KEEP_TAIL)
+      if (!folded) throw new ChatError('There isn’t enough earlier conversation to compact yet.')
+    } finally {
+      this.running.delete(id)
+      conversation.busy = false
+      conversation.updatedAt = Date.now()
+      this.changed(conversation)
+    }
+  }
+
+  /** Auto-compaction before a reply: fold old turns away once they pass the threshold. */
+  private async maybeCompact(conversation: Conversation, model: ModelRef, signal: AbortSignal): Promise<void> {
+    const from = conversation.compactedCount ?? 0
+    const pending = conversation.messages.slice(from, -1)
+    const chars =
+      pending.reduce(
+        (total, entry) =>
+          total + entry.content.length + (entry.attachments?.reduce((sum, att) => sum + (att.content?.length ?? 0), 0) ?? 0),
+        conversation.summary?.length ?? 0,
+      )
+    if (chars < COMPACT_CHARS) return
+    try {
+      await this.foldIntoSummary(conversation, model, signal, KEEP_TAIL + 1)
+    } catch {
+      // Compaction is a courtesy. If it fails, carry on uncompacted.
+    }
+  }
+
+  /**
+   * Summarises everything before the kept tail into `conversation.summary`.
+   * The summary rides in the system prompt; covered messages leave the wire.
+   */
+  private async foldIntoSummary(
+    conversation: Conversation,
+    model: ModelRef,
+    signal: AbortSignal,
+    keepTail: number,
+  ): Promise<boolean> {
+    const from = conversation.compactedCount ?? 0
+    const end = conversation.messages.length - keepTail
+    if (end <= from) return false
+    const transcript = transcriptOf(conversation.messages.slice(from, end), conversation.summary)
+    if (!transcript.trim()) return false
+    const provider = providerById(model.provider)
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
+    let summary = ''
+    const stream = streamReply(
+      provider,
+      credentials,
+      {
+        model: model.id,
+        system: 'You write a compact summary of a conversation so the work can continue from the summary alone. Keep decisions, current state, file paths, names, preferences and open threads. Skip greetings, false starts and anything since superseded. Write in plain prose with short headings, no preamble.',
+        messages: [{ role: 'user', content: transcript }],
+        signal,
+      },
+      this.fetcher,
+    )
+    for await (const chunk of stream) {
+      if (signal.aborted) throw new Error('stopped')
+      if (chunk.kind === 'text') summary += chunk.text
+    }
+    summary = summary.trim().slice(0, 8000)
+    if (!summary) return false
+    conversation.summary = summary
+    conversation.compactedCount = end
+    conversation.updatedAt = Date.now()
+    this.store.save(conversation)
+    this.announce(conversation)
+    return true
   }
 
   /** Puts a file back the way it was before the model changed it. */
@@ -386,22 +495,25 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       const credentials = this.credentials.get(model.provider)
       if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
 
+      // Long chats fold their early turns into a summary before they crowd the model out.
+      await this.maybeCompact(conversation, model, controller.signal)
+
       // Not every model will take tools. If one refuses them, carry on as a plain chat.
       let offerTools = workspace !== null
 
       // Each round is one request. It ends when the model answers instead of asking for a tool.
       for (let round = 0; round < MAX_ROUNDS; round++) {
         // The answer so far is part of the history, so the model sees its own earlier turns.
-        const history = conversation.messages.filter((entry) => entry !== answer)
+        const history = conversation.messages.filter((entry) => entry !== answer).slice(conversation.compactedCount ?? 0)
         const stream = streamReply(
           provider,
           credentials,
           {
             model: model.id,
             maxOutput: this.cache.get(model.provider)?.models.find((entry) => entry.id === model.id)?.maxOutput,
-            system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name, agentContextOf(workspace, this.store.settings.autoApprove)),
+            system: systemPrompt(conversation.mode, this.store.settings.instructions, workspace?.name, agentContextOf(workspace, this.store.settings.autoApprove, conversation)),
             messages: toWire([...history, answer]),
-            tools: offerTools ? TOOLS : undefined,
+            tools: offerTools ? (conversation.plan ? TOOLS.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : TOOLS) : undefined,
             signal: controller.signal,
           },
           this.fetcher,
@@ -426,6 +538,10 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
               answer.thinking = (answer.thinking ?? '') + chunk.text
               thought += chunk.text
               later()
+            } else if (chunk.kind === 'usage') {
+              const usage = (answer.usage ??= {})
+              if (chunk.input != null) usage.inputTokens = chunk.input
+              if (chunk.output != null) usage.outputTokens = chunk.output
             } else {
               // Hand over what has arrived, then start a fresh line for when the reply carries on.
               flush()
@@ -488,6 +604,14 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       status: 'waiting',
     }
     ;(answer.steps ??= []).push(step)
+    // Plan mode is enforced here, not just by what's offered: a call the
+    // model invents anyway still doesn't touch anything.
+    if (conversation.plan && !READ_ONLY_TOOLS.has(call.name)) {
+      step.status = 'failed'
+      step.result = 'Plan mode is read-only, so this was not done. Turn plan mode off to let the agent make changes.'
+      this.announce(conversation)
+      return
+    }
     if (CHANGES_FILES.has(call.name)) this.lookBefore(workspace, step, call)
     this.announce(conversation)
 
@@ -612,18 +736,23 @@ export function titleFrom(text: string): string {
  */
 export function toWire(messages: ChatMessage[]): WireMessage[] {
   const wire: WireMessage[] = []
-  const addText = (role: 'user' | 'assistant', text: string) => {
-    if (!text) return
+  const addText = (role: 'user' | 'assistant', text: string | WirePart[]) => {
+    if (!text || (typeof text === 'string' && !text)) return
     const previous = wire.at(-1)
     // Two messages in a row from the same side are joined, unless the first one asked for a tool.
-    if (previous?.role === role && !(previous.role === 'assistant' && previous.toolCalls?.length)) {
+    if (
+      previous?.role === role &&
+      typeof previous.content === 'string' &&
+      typeof text === 'string' &&
+      !(previous.role === 'assistant' && previous.toolCalls?.length)
+    ) {
       previous.content += `\n\n${text}`
-    } else wire.push({ role, content: text })
+    } else wire.push({ role, content: text } as WireMessage)
   }
 
   for (const entry of messages) {
     if (entry.role === 'user') {
-      addText('user', entry.content)
+      addText('user', wireUserContent(entry))
       continue
     }
     const steps = entry.steps ?? []
@@ -657,10 +786,65 @@ function refusesTools(error: unknown): boolean {
 }
 
 
-/** What a folder chat knows before it starts: its rules, its memory, its skills. */
-function agentContextOf(workspace: Workspace | null, autoApprove: boolean) {
-  if (!workspace) return undefined
-  return { files: workspace.contextFiles() || undefined, skills: workspace.skillsIndex(), autoApprove }
+/**
+ * What a chat knows before it starts: its rules, memory and skills (folder
+ * chats), whether plan mode and auto-approve apply, and the summary standing
+ * in for compacted turns.
+ */
+function agentContextOf(workspace: Workspace | null, autoApprove: boolean, conversation: Conversation) {
+  return {
+    files: workspace?.contextFiles() || undefined,
+    skills: workspace?.skillsIndex(),
+    autoApprove,
+    plan: conversation.plan || undefined,
+    summary: conversation.summary,
+  }
+}
+
+/** Keeps attachments honest and bounded, whatever a client sends. */
+function sanitizeAttachments(value: unknown): Attachment[] {
+  if (!Array.isArray(value)) return []
+  const out: Attachment[] = []
+  for (const raw of value.slice(0, 10)) {
+    const att = (raw ?? {}) as Partial<Attachment>
+    const name = String(att.name ?? 'attachment').trim().slice(0, 200) || 'attachment'
+    if (att.kind === 'image' && typeof att.dataUrl === 'string' && att.dataUrl.startsWith('data:image/') && att.dataUrl.length <= 2_500_000) {
+      out.push({ name, kind: 'image', size: att.dataUrl.length, dataUrl: att.dataUrl })
+    } else if (typeof att.content === 'string' && att.content) {
+      out.push({ name, kind: 'text', size: att.content.length, content: att.content.slice(0, 30_000) })
+    }
+  }
+  return out
+}
+
+/** What the model actually receives for a user turn: its words, its files, its images. */
+function wireUserContent(entry: ChatMessage): string | WirePart[] {
+  let text = entry.content
+  const parts: WirePart[] = []
+  for (const att of entry.attachments ?? []) {
+    if (att.kind === 'text' && att.content) {
+      text += `\n\n--- Attached file “${att.name}” ---\n${att.content}`
+    } else if (att.kind === 'image' && att.dataUrl) {
+      const match = att.dataUrl.match(/^data:([^;]+);base64,([\s\S]*)$/)
+      if (match) parts.push({ type: 'image', mediaType: match[1], data: match[2] })
+      else text += `\n\n[Attached image: ${att.name}]`
+    }
+  }
+  return parts.length ? [{ type: 'text', text }, ...parts] : text
+}
+
+/** The covered turns, flattened for the summariser. Tool results ride along, trimmed. */
+function transcriptOf(messages: ChatMessage[], priorSummary?: string): string {
+  const lines = messages.map((entry) => {
+    const who = entry.role === 'user' ? 'User' : 'Assistant'
+    const files = entry.attachments?.length ? ` [attachments: ${entry.attachments.map((att) => att.name).join(', ')}]` : ''
+    const tools = entry.steps?.length
+      ? entry.steps.map((step) => `  (${step.name}: ${(step.result ?? step.status).slice(0, 300)})`).join('\n')
+      : ''
+    return `${who}: ${entry.content}${files}${tools ? `\n${tools}` : ''}`
+  })
+  const body = [...(priorSummary ? [`Earlier summary:\n${priorSummary}`] : []), ...lines].join('\n\n')
+  return body.length > 60_000 ? `${body.slice(0, 59_900)}…` : body
 }
 
 function messageOf(error: unknown): string {

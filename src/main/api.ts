@@ -49,6 +49,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder 
     setPinned: (...args) => chat.setPinned(...args),
     deleteConversation: (id) => chat.deleteConversation(id),
     approveStep: (...args) => chat.approveStep(...args),
+    setPlan: (...args) => chat.setPlan(...args),
   }
 
   const desktopApi: DesktopApi = {
@@ -67,6 +68,9 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder 
     approveStep: (...args) => chat.approveStep(...args),
     undoStep: (...args) => chat.undoStep(...args),
     saveFiles: async (...args) => chat.saveFiles(...args),
+    compactConversation: (...args) => chat.compactConversation(...args),
+    listWorkspaceFiles: async (...args) => chat.listWorkspaceFiles(...args),
+    readWorkspaceFile: async (...args) => chat.readWorkspaceFile(...args),
   }
 
   // Phones talk plain HTTP on the local network, so they only get what the chat needs.

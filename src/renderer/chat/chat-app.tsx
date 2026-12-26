@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { Settings as SettingsIcon } from 'lucide-react'
-import type { ChatMode, ConversationSummary, ModelRef, ProviderId } from '../../shared/types'
+import type { Attachment, ChatMode, ConversationSummary, ModelRef, ProviderId } from '../../shared/types'
 import type { Client } from '../client'
 import { modelName } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -40,6 +40,8 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const [deleting, setDeleting] = useState<ConversationSummary | null>(null)
   const [pickedModel, setPickedModel] = useState<ModelRef | null>(null)
   const [pickedMode, setPickedMode] = useState<ChatMode | null>(null)
+  /** Plan mode picked for a chat that hasn't started yet. Open chats carry their own. */
+  const [pickedPlan, setPickedPlan] = useState(false)
   const [problem, setProblem] = useState<string | null>(null)
   const drafts = useRef<Record<string, string>>({})
   const search = useRef<HTMLInputElement>(null)
@@ -72,6 +74,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const open = useCallback((id: string | null) => {
     setOpenId(id)
     setPickedMode(null)
+    setPickedPlan(false)
     setProblem(null)
     setDrawer(false)
   }, [])
@@ -127,6 +130,11 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const pickedStillWorks = pickedModel && connected.some(({ id }) => id === pickedModel.provider)
   const model = pickedStillWorks ? pickedModel : (app?.settings.model ?? null)
   const mode = pickedMode ?? conversation?.mode ?? app?.settings.mode ?? 'standard'
+  const plan = openId ? Boolean(conversation?.plan) : pickedPlan
+  const onPlanToggle = useCallback(() => {
+    if (openId) void run(client.setPlan(openId, !plan))
+    else setPickedPlan(!plan)
+  }, [client, openId, plan, run])
 
   const requireModel = useCallback((): ModelRef => {
     if (!model) throw new Error('Choose a model first.')
@@ -194,12 +202,15 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     ) : null
   }
 
-  const send = (text: string) =>
+  const send = (text: string, attachments: Attachment[], planOn: boolean) =>
     run(
       (async () => {
         const id = await client.send({
           conversationId: openId ?? undefined,
           text,
+          attachments: attachments.length ? attachments : undefined,
+          // Only a new chat takes its plan from here; open ones toggle via setPlan.
+          plan: openId ? undefined : planOn,
           model: requireModel(),
           mode,
           // A brand new chat starts with the folder shown in the box beside it.
@@ -214,6 +225,16 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     setConnecting(null)
     setSettings(section)
   }
+
+  const mentionApi =
+    desktop && folder
+      ? {
+          list: () => desktop.listWorkspaceFiles(folder),
+          read: (path: string) => desktop.readWorkspaceFile(folder, path),
+        }
+      : undefined
+  const onCompact =
+    desktop && openId ? () => void run(desktop.compactConversation(openId)) : undefined
 
   const draftKey = openId ?? 'new'
   const composer = (
@@ -230,6 +251,9 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       }}
       onSend={send}
       onStop={() => void run(client.stop(openId!))}
+      plan={plan}
+      onPlanToggle={onPlanToggle}
+      mentionApi={mentionApi}
       workspacePicker={
         <WorkspacePicker
           folder={folder}
@@ -342,6 +366,7 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 onApprove={onApprove}
                 onUndo={desktop ? onUndo : undefined}
                 onSaveFiles={desktop ? onSaveFiles : undefined}
+                onCompact={onCompact}
               />
             ) : (
               <div className="flex-1" />

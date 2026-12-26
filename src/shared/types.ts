@@ -91,6 +91,10 @@ export interface ChatMessage {
   content: string
   createdAt: number
   model?: ModelRef
+  /** Files and images the user attached to this message. */
+  attachments?: Attachment[]
+  /** Token usage the provider reported for this reply, when it shares it. */
+  usage?: { inputTokens?: number; outputTokens?: number }
   /** Set when the reply failed. `content` still holds whatever arrived first. */
   error?: string
   /** Why the reply ended early, if it did. */
@@ -111,9 +115,26 @@ export interface ConversationSummary {
   busy: boolean
 }
 
+export interface Attachment {
+  name: string
+  kind: 'image' | 'text'
+  /** Size in bytes (or characters, for text read on the device). */
+  size: number
+  /** Text content for files. Capped before it is stored. */
+  content?: string
+  /** Full data: URL for images the model can be shown. */
+  dataUrl?: string
+}
+
 export interface Conversation extends ConversationSummary {
   mode: ChatMode
   messages: ChatMessage[]
+  /** Plan mode: read-only. The model explores and proposes, but never writes or runs. */
+  plan?: boolean
+  /** Summary standing in for the compacted-away early turns. */
+  summary?: string
+  /** How many leading messages `summary` covers. */
+  compactedCount?: number
   /** Folder on this PC the model may read and change. Null when it’s a plain chat. */
   workspace?: string | null
 }
@@ -202,6 +223,10 @@ export interface ReplyOptions {
 export interface SendInput extends ReplyOptions {
   conversationId?: string
   text: string
+  /** Files/images going with this message. Text is capped; images ride as data URLs. */
+  attachments?: Attachment[]
+  /** Plan mode for a newly started chat. */
+  plan?: boolean
   /** Folder a newly started chat may work in. Ignored when replying to an existing one. */
   workspace?: string | null
 }
@@ -224,6 +249,8 @@ export interface ChatApi {
   deleteConversation(id: string): Promise<void>
   /** Lets a change or command that is waiting go ahead, or refuses it. Phones only when the user allows it. */
   approveStep(conversationId: string, stepId: string, approve: boolean): Promise<void>
+  /** Turns plan (read-only) mode on or off for a chat. */
+  setPlan(conversationId: string, plan: boolean): Promise<void>
 }
 
 /** Calls only the desktop window may make. */
@@ -251,6 +278,12 @@ export interface DesktopApi {
    * the no-folder path: the chat builds, then asks where it belongs.
    */
   saveFiles(folder: string, files: ArtifactFile[]): Promise<string[]>
+  /** Folds the older turns of a long chat into a summary the model keeps working from. */
+  compactConversation(conversationId: string): Promise<void>
+  /** Paths inside a folder, for @-mentions in the composer. */
+  listWorkspaceFiles(folder: string): Promise<string[]>
+  /** One file's contents for an @-mention. Capped; refuses paths outside the folder. */
+  readWorkspaceFile(folder: string, path: string): Promise<string>
 }
 
 export const CHAT_METHODS = [
@@ -265,6 +298,7 @@ export const CHAT_METHODS = [
   'setPinned',
   'deleteConversation',
   'approveStep',
+  'setPlan',
 ] as const satisfies readonly (keyof ChatApi)[]
 
 export const DESKTOP_METHODS = [
@@ -282,6 +316,9 @@ export const DESKTOP_METHODS = [
   'setWorkspace',
   'undoStep',
   'saveFiles',
+  'compactConversation',
+  'listWorkspaceFiles',
+  'readWorkspaceFile',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

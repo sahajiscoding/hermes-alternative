@@ -142,6 +142,9 @@ export const TOOLS: ToolDefinition[] = [
 ]
 
 /** The tools that change a file on disk. Shown as a difference and undoable. */
+/** The tools plan mode allows: look, read, search, and keep the plan. Nothing touches disk. */
+export const READ_ONLY_TOOLS = new Set(['list_files', 'glob_files', 'read_file', 'search_files', 'update_todos'])
+
 export const CHANGES_FILES = new Set(['write_file', 'edit_file', 'save_memory', 'create_skill'])
 
 /** Everything that touches the PC, and so waits for the user — unless auto-approve is on. */

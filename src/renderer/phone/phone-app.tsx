@@ -57,6 +57,13 @@ function Connected({ token, onForget, onUnpaired }: { token: string; onForget: (
     if (status === 'unpaired') onUnpaired()
   }, [status, onUnpaired])
 
+  // Push: ping this phone even when the tab is closed (permission asked by tap, below).
+  const [pushReady, setPushReady] = useState(false)
+  useEffect(() => {
+    if (status !== 'online') return
+    void subscribePush(token).then(setPushReady)
+  }, [status, token])
+
   if (!connection || !seen) {
     return (
       <div className="grid h-dvh place-items-center p-6 text-center text-muted">
@@ -67,15 +74,26 @@ function Connected({ token, onForget, onUnpaired }: { token: string; onForget: (
     )
   }
   return (
-    <ChatApp
-      client={connection.client}
-      online={status === 'online'}
-      phoneFooter={
-        <Button kind="quiet" className="w-full justify-start px-3" onClick={onForget}>
-          Disconnect this phone
+    <>
+      <ChatApp
+        client={connection.client}
+        online={status === 'online'}
+        phoneFooter={
+          <Button kind="quiet" className="w-full justify-start px-3" onClick={onForget}>
+            Disconnect this phone
+          </Button>
+        }
+      />
+      {!pushReady && pushSupported() && (
+        <Button
+          kind="primary"
+          className="fixed inset-x-0 bottom-24 z-40 mx-auto w-fit shadow-xl"
+          onClick={() => void Notification.requestPermission().then(() => void subscribePush(token).then(setPushReady))}
+        >
+          Turn on notifications
         </Button>
-      }
-    />
+      )}
+    </>
   )
 }
 
@@ -127,4 +145,45 @@ function Pairing({ removed, onPaired }: { removed: boolean; onPaired: (token: st
       </form>
     </main>
   )
+}
+
+/** True where this browser can be pushed to at all. */
+function pushSupported(): boolean {
+  return typeof window !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+}
+
+/**
+ * Subscribes this browser to Web Push with the PC, when permission is already
+ * granted. Resolves true when the PC has our subscription.
+ */
+async function subscribePush(token: string): Promise<boolean> {
+  if (!pushSupported() || Notification.permission !== 'granted') return false
+  try {
+    const keyResponse = await fetch('/api/v1/push/public-key', { headers: { authorization: `Bearer ${token}` } })
+    if (!keyResponse.ok) return false
+    const { publicKey } = (await keyResponse.json()) as { publicKey?: string }
+    if (!publicKey) return false
+    const registration = await navigator.serviceWorker.register('/sw.js')
+    let subscription = await registration.pushManager.getSubscription()
+    subscription ??= await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey),
+    })
+    const response = await fetch('/api/v1/push/subscribe', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ subscription: subscription.toJSON() }),
+    })
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
+function urlBase64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64.length % 4)) % 4)
+  const raw = atob((base64 + padding).replace(/-/g, '+').replace(/_/g, '/'))
+  const bytes = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+  return bytes
 }

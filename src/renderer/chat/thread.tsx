@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown } from 'lucide-react'
+import { ArrowDown, ListChecks, Minimize2 } from 'lucide-react'
 import type { ArtifactFile } from '../../shared/artifacts'
 import type { Conversation, ProviderState } from '../../shared/types'
 import { modelName } from '../lib/models'
@@ -19,10 +19,12 @@ interface Props {
   onUndo?: (stepId: string) => void
   /** Saves a reply's files into a folder the user picks. Absent on phones, and while busy. */
   onSaveFiles?: (files: ArtifactFile[]) => void
+  /** Folds older turns into a summary. Desktop only; absent on phones. */
+  onCompact?: () => void
 }
 
 /** Mount with the conversation id as `key`, so each one starts at its newest message. */
-export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles }: Props) {
+export function Thread({ conversation, providers, showThinking, canApprove, onEdit, onRetry, onApprove, onUndo, onSaveFiles, onCompact }: Props) {
   const { messages, busy } = conversation
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -49,6 +51,7 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
 
   // A new question always brings the reader back down.
   const lastQuestion = messages.findLast(({ role }) => role === 'user')?.id
+  const canCompact = !busy && messages.length > 5 && (conversation.compactedCount ?? 0) < messages.length - 4
   useEffect(toEnd, [lastQuestion])
 
   const top = useRef(0)
@@ -66,6 +69,30 @@ export function Thread({ conversation, providers, showThinking, canApprove, onEd
     <div className="relative min-h-0 flex-1">
       <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto">
         <div ref={content} className="mx-auto flex max-w-3xl flex-col gap-7 px-4 pt-6 pb-8 sm:px-6">
+          {(conversation.plan || conversation.summary || canCompact) && (
+            <div className="space-y-2">
+              {conversation.plan && (
+                <p className="flex items-center gap-2 text-sm text-blue">
+                  <ListChecks className="size-4 shrink-0" />
+                  Plan mode — Hermes reads and proposes, but won’t change files or run commands.
+                </p>
+              )}
+              {conversation.summary && (
+                <details className="rounded-2xl border border-line bg-raised px-4 py-3 text-sm">
+                  <summary className="cursor-pointer text-muted">
+                    Earlier turns compacted into a summary{conversation.compactedCount ? ` (${conversation.compactedCount} messages)` : ''} — Hermes carries this forward.
+                  </summary>
+                  <p className="mt-2 leading-relaxed whitespace-pre-wrap">{conversation.summary}</p>
+                </details>
+              )}
+              {canCompact && onCompact && (
+                <Button onClick={onCompact} className="gap-1.5" title="Replace the older turns with a summary, so long chats stay within the model's reach">
+                  <Minimize2 className="size-4" />
+                  Compact earlier turns
+                </Button>
+              )}
+            </div>
+          )}
           {messages.map((message, index) => {
             const last = index === messages.length - 1
             return message.role === 'user' ? (

@@ -1,5 +1,5 @@
 import { memo, useDeferredValue, useMemo, useState } from 'react'
-import { Check, Copy, FolderDown, Pencil, RotateCcw } from 'lucide-react'
+import { Check, Copy, FileText, FolderDown, Pencil, RotateCcw } from 'lucide-react'
 import { extractArtifacts } from '../../shared/artifacts'
 import type { ArtifactFile, ChatMessage, ToolStep } from '../../shared/types'
 import { useCopy } from '../lib/copy'
@@ -77,6 +77,20 @@ export const UserMessage = memo(function UserMessage({
         )}
       </div>
       <div className="max-w-[85%] rounded-2xl rounded-br-md bg-tint px-4 py-2.5 leading-relaxed whitespace-pre-wrap wrap-anywhere">
+        {message.attachments && message.attachments.length > 0 && (
+          <div className={cn('flex flex-wrap gap-1.5', message.content && 'mb-2')}>
+            {message.attachments.map((att, index) =>
+              att.kind === 'image' && att.dataUrl ? (
+                <img key={index} src={att.dataUrl} alt={att.name} className="max-h-44 max-w-full rounded-lg border border-line/60 object-contain" />
+              ) : (
+                <span key={index} className="inline-flex items-center gap-1.5 rounded-lg bg-surface/80 px-2 py-1 text-xs">
+                  <FileText className="size-3.5 shrink-0 text-muted" />
+                  {att.name}
+                </span>
+              ),
+            )}
+          </div>
+        )}
         {message.content}
       </div>
     </div>
@@ -132,6 +146,16 @@ export const AssistantMessage = memo(function AssistantMessage({
           <span className="min-w-0 truncate text-muted">{activity}</span>
         )}
         {message.cutOff === 'stopped' && <span className="shrink-0 text-muted">stopped early</span>}
+        {message.usage && (message.usage.inputTokens != null || message.usage.outputTokens != null) && (
+          <span
+            className="shrink-0 text-xs text-muted tabular-nums"
+            title={`Tokens this reply used — ${message.usage.inputTokens?.toLocaleString() ?? '?'} in, ${message.usage.outputTokens?.toLocaleString() ?? '?'} out`}
+          >
+            {message.usage.inputTokens != null && `${shortNumber(message.usage.inputTokens)} in`}
+            {message.usage.inputTokens != null && message.usage.outputTokens != null && ' · '}
+            {message.usage.outputTokens != null && `${shortNumber(message.usage.outputTokens)} out`}
+          </span>
+        )}
       </div>
       {showThinking && thinking && <Thinking text={thinking} streaming={thinkingNow} />}
       {steps.length > 0 && <ToolSteps steps={steps} canApprove={canApprove} onApprove={onApprove} onUndo={onUndo} />}
@@ -229,3 +253,8 @@ function activityOf(step: ToolStep): string {
   }
 }
 
+
+/** 1,234 → "1.2k", so a token count fits beside the model name. */
+function shortNumber(value: number): string {
+  return value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value)
+}

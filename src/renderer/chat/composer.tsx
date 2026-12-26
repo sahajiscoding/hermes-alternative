@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { ArrowUp, Check, ChevronDown, Mic, Square } from 'lucide-react'
-import type { ChatMode } from '../../shared/types'
+import { ArrowUp, Check, ChevronDown, FileText, ListChecks, Mic, Paperclip, Square, X } from 'lucide-react'
+import type { Attachment, ChatMode } from '../../shared/types'
 import { MODES, modeInfo } from '../lib/models'
 import { cn } from '../lib/utils'
 import { MenuItem, Stripe, popupClass } from '../ui'
@@ -23,8 +23,13 @@ interface Props {
   workspacePicker?: ReactNode
   onMode: (mode: ChatMode) => void
   onDraft: (text: string) => void
-  onSend: (text: string) => Promise<boolean>
+  onSend: (text: string, attachments: Attachment[], plan: boolean) => Promise<boolean>
   onStop: () => void
+  /** Plan mode: read-only. The model explores and proposes, never writes or runs. */
+  plan: boolean
+  onPlanToggle: () => void
+  /** @-mentions into the chat's folder. Absent on phones and folderless chats. */
+  mentionApi?: { list: () => Promise<string[]>; read: (path: string) => Promise<string> }
 }
 
 export function Composer({
@@ -39,9 +44,20 @@ export function Composer({
   onDraft,
   onSend,
   onStop,
+  plan,
+  onPlanToggle,
+  mentionApi,
 }: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
+  const [attachments, setAttachments] = useState<Attachment[]>([])
+  const [attachError, setAttachError] = useState<string | null>(null)
+  const [dragOver, setDragOver] = useState(false)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(null)
+  const [mentionFiles, setMentionFiles] = useState<string[]>([])
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const mentionCache = useRef<string[] | null>(null)
   const [listening, setListening] = useState(false)
   const recognition = useRef<SpeechRecognitionLike | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -93,14 +109,98 @@ export function Composer({
     }
   }
 
-  const ready = Boolean(text.trim()) && !busy && !blocked && !sending
+  const addFiles = async (list: FileList | File[]) => {
+    const files = Array.from(list)
+    if (!files.length) return
+    const next = [...attachments]
+    let error: string | null = null
+    for (const file of files) {
+      if (next.length >= 10) {
+        error = 'Up to 10 files can ride along on one message.'
+        break
+      }
+      try {
+        if (file.type.startsWith('image/')) {
+          if (file.size > 2_000_000) {
+            error = `“${file.name}” is over 2 MB, too large to attach.`
+            continue
+          }
+          next.push({ name: file.name, kind: 'image', size: file.size, dataUrl: await readDataUrl(file) })
+        } else if (file.type.startsWith('text/') || TEXT_FILE.test(file.name)) {
+          next.push({ name: file.name, kind: 'text', size: file.size, content: (await readText(file)).slice(0, 30_000) })
+        } else {
+          error = `“${file.name}” can’t be attached — images and text files only.`
+        }
+      } catch {
+        error = `Couldn’t read “${file.name}”.`
+      }
+    }
+    setAttachments(next)
+    setAttachError(error)
+  }
+
+  // @-mentions: typing `@path` offers the folder's files; picking one attaches its contents.
+  const detectMention = (value: string, caret: number) => {
+    if (!mentionApi) return
+    const upto = value.slice(0, caret)
+    const at = upto.lastIndexOf('@')
+    if (at < 0 || (at > 0 && !/\s/.test(upto[at - 1])) || !/^[\w./-]*$/.test(upto.slice(at + 1))) {
+      if (mention) setMention(null)
+      return
+    }
+    if (!mentionCache.current) {
+      void mentionApi
+        .list()
+        .then((files) => {
+          mentionCache.current = files
+          setMentionFiles(files)
+        })
+        .catch(() => setMentionFiles([]))
+    }
+    setMention({ start: at, query: upto.slice(at + 1) })
+    setMentionIndex(0)
+  }
+
+  const mentionOptions = useMemo(() => {
+    if (!mention) return []
+    const query = mention.query.toLowerCase()
+    return mentionFiles.filter((file) => !query || file.toLowerCase().includes(query)).slice(0, 8)
+  }, [mention, mentionFiles])
+
+  const selectMention = async (path: string) => {
+    if (!mentionApi || !mention) return
+    let content: string
+    try {
+      content = await mentionApi.read(path)
+    } catch {
+      setAttachError(`Couldn’t read “${path}” from the folder.`)
+      return
+    }
+    const insertion = `@${path} `
+    const caret = input.current?.selectionStart ?? text.length
+    const next = text.slice(0, mention.start) + insertion + text.slice(caret)
+    change(next)
+    setAttachments((prev) => [...prev, { name: path, kind: 'text' as const, size: content.length, content }].slice(0, 10))
+    setMention(null)
+    const pos = mention.start + insertion.length
+    requestAnimationFrame(() => {
+      input.current?.focus()
+      input.current?.setSelectionRange(pos, pos)
+    })
+  }
+
+  const ready = (Boolean(text.trim()) || attachments.length > 0) && !busy && !blocked && !sending
   const send = async () => {
     if (!ready) return
     setSending(true)
-    const sent = await onSend(text.trim())
+    const sent = await onSend(text.trim(), attachments, plan)
     setSending(false)
-    // A failed send leaves the text where it was.
-    if (sent) change('')
+    // A failed send leaves the draft and its files where they were.
+    if (sent) {
+      change('')
+      setAttachments([])
+      setMention(null)
+    }
   }
 
   return (
@@ -109,11 +209,22 @@ export function Composer({
         event.preventDefault()
         void send()
       }}
+      onDragOver={(event) => {
+        event.preventDefault()
+        if (!dragOver) setDragOver(true)
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(event) => {
+        event.preventDefault()
+        setDragOver(false)
+        void addFiles(event.dataTransfer.files)
+      }}
       className={cn(
         'relative overflow-hidden rounded-2xl',
         envelope
           ? 'envelope shadow-xl shadow-black/15'
           : 'border border-line bg-raised shadow-sm transition-colors focus-within:border-blue',
+        dragOver && 'outline-2 outline-dashed outline-blue',
       )}
     >
       {envelope && <Stamp key={mode} mode={mode} className="absolute top-3 right-3 h-20 rotate-3 animate-stick stamp-shadow sm:h-24" />}
@@ -125,8 +236,39 @@ export function Composer({
         aria-label="Message"
         placeholder={envelope ? modeInfo(mode).placeholder : 'Write a message'}
         value={text}
-        onChange={(event) => change(event.target.value)}
+        onChange={(event) => {
+          change(event.target.value)
+          detectMention(event.target.value, event.target.selectionStart ?? event.target.value.length)
+        }}
+        onSelect={(event) => detectMention(text, event.currentTarget.selectionStart ?? text.length)}
+        onPaste={(event) => {
+          if (event.clipboardData.files.length) {
+            event.preventDefault()
+            void addFiles(event.clipboardData.files)
+          }
+        }}
         onKeyDown={(event) => {
+          if (mention && mentionOptions.length > 0) {
+            if (event.key === 'ArrowDown') {
+              event.preventDefault()
+              setMentionIndex((index) => Math.min(index + 1, mentionOptions.length - 1))
+              return
+            }
+            if (event.key === 'ArrowUp') {
+              event.preventDefault()
+              setMentionIndex((index) => Math.max(index - 1, 0))
+              return
+            }
+            if (event.key === 'Enter' || event.key === 'Tab') {
+              event.preventDefault()
+              void selectMention(mentionOptions[mentionIndex] ?? mentionOptions[0])
+              return
+            }
+          }
+          if (mention && event.key === 'Escape') {
+            setMention(null)
+            return
+          }
           // While composing (Hindi, Japanese…), Enter confirms the word. On touch keyboards it adds a line.
           if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || touch) return
           event.preventDefault()
@@ -137,12 +279,99 @@ export function Composer({
           envelope && 'pr-24 text-lg/7 sm:pr-28',
         )}
       />
+      {mention && (
+        <div className="mx-3 mb-1 max-h-48 overflow-y-auto rounded-xl border border-line bg-raised p-1 shadow-lg" role="listbox" aria-label="Files in this chat’s folder">
+          {mentionOptions.length === 0 ? (
+            <p className="px-2 py-1.5 text-sm text-muted">{mentionFiles.length ? 'No files match.' : 'Looking in the folder…'}</p>
+          ) : (
+            mentionOptions.map((path, index) => (
+              <button
+                key={path}
+                type="button"
+                role="option"
+                aria-selected={index === mentionIndex}
+                onMouseDown={(event) => {
+                  event.preventDefault()
+                  void selectMention(path)
+                }}
+                onMouseEnter={() => setMentionIndex(index)}
+                className={cn('flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm', index === mentionIndex && 'bg-hover')}
+              >
+                <FileText className="size-4 shrink-0 text-muted" />
+                <span className="truncate">{path}</span>
+              </button>
+            ))
+          )}
+        </div>
+      )}
+      {attachments.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 px-3 pt-1.5">
+          {attachments.map((att, index) => (
+            <span key={index} className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-ground py-0.5 pr-1 pl-1.5 text-xs">
+              {att.kind === 'image' && att.dataUrl ? (
+                <img src={att.dataUrl} alt="" className="size-6 rounded object-cover" />
+              ) : (
+                <FileText className="size-3.5 text-muted" />
+              )}
+              <span className="max-w-40 truncate">{att.name}</span>
+              <button
+                type="button"
+                aria-label={`Remove ${att.name}`}
+                onClick={() => setAttachments(attachments.filter((_, at) => at !== index))}
+                className="grid size-5 place-items-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <X className="size-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {attachError && <p className="px-4 pt-1 text-xs text-red">{attachError}</p>}
       <div className="flex items-center gap-1 p-2">
         {modelPicker}
         {/* A new chat has the stamps right below for this. */}
         {!envelope && <ModePicker mode={mode} onMode={onMode} />}
         {workspacePicker}
+        <button
+          type="button"
+          onClick={onPlanToggle}
+          aria-pressed={plan}
+          title={
+            plan
+              ? 'Plan mode is on: Hermes explores and proposes, but won’t change files or run commands. Tap to turn it off.'
+              : 'Plan mode: Hermes explores the folder and proposes a plan, without changing anything. Tap to turn it on.'
+          }
+          className={cn(
+            'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:py-2',
+            plan ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
+          )}
+        >
+          <ListChecks className="size-4" />
+          <span className="max-sm:hidden">Plan</span>
+        </button>
         <div className="ml-auto flex shrink-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={() => fileInput.current?.click()}
+            disabled={busy}
+            aria-label="Attach files"
+            title="Attach files or images — or drop them here"
+            className="grid size-9 place-items-center rounded-full border border-line text-muted transition-colors hover:text-ink pointer-coarse:size-10 disabled:opacity-50"
+          >
+            <Paperclip className="size-4.5" />
+          </button>
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            className="hidden"
+            aria-hidden="true"
+            tabIndex={-1}
+            onChange={(event) => {
+              void addFiles(event.target.files ?? [])
+              event.target.value = ''
+            }}
+          />
           {SpeechCtor && (
             <button
               type="button"
@@ -233,3 +462,23 @@ const SpeechCtor: SpeechRecognitionCtor | undefined =
     : ((window as unknown as { SpeechRecognition?: SpeechRecognitionCtor; webkitSpeechRecognition?: SpeechRecognitionCtor })
         .SpeechRecognition ??
       (window as unknown as { webkitSpeechRecognition?: SpeechRecognitionCtor }).webkitSpeechRecognition)
+
+const TEXT_FILE = /\.(txt|md|json|ts|tsx|js|jsx|mjs|cjs|css|scss|html|xml|csv|ya?ml|toml|py|rb|go|rs|java|c|h|cpp|hpp|sh|ps1|bat|log|ini|cfg|sql|vue|svelte)$/i
+
+function readText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(reader.error ?? new Error('read failed'))
+    reader.readAsText(file)
+  })
+}
+
+function readDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(reader.error ?? new Error('read failed'))
+    reader.readAsDataURL(file)
+  })
+}
