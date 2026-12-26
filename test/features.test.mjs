@@ -582,7 +582,7 @@ test('/diff shows uncommitted changes and says so when there is no repo', async 
   const root = project()
   assert.match(await chat.folderDiff(root), /not a git repository/)
 
-  const git = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
+  const git = (args) => execFileSync('git', ['-c', 'safe.directory=*', ...args], { cwd: root, encoding: 'utf8' })
   git(['init', '-q'])
   git(['config', 'user.email', 'test@example.com'])
   git(['config', 'user.name', 'Test'])
@@ -1375,7 +1375,7 @@ test('CLI args parse run prompts, folders and modes', () => {
 /** A tiny git repository with one committed file. */
 function gitRepo() {
   const root = tempDir()
-  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
+  const git = (...args) => execFileSync('git', ['-c', 'safe.directory=*', ...args], { cwd: root, encoding: 'utf8' })
   git('init', '-q')
   git('config', 'user.email', 'test@example.com')
   git('config', 'user.name', 'Test')

@@ -15,7 +15,13 @@ export interface DaemonWorktreeInfo {
 }
 
 async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  // -c safe.directory=* : a folder owned by another user (or created by a
+  // service account) must not make every repository command fail.
+  const { stdout } = await execFileAsync('git', ['-c', 'safe.directory=*', ...args], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  })
   return stdout
 }
 
