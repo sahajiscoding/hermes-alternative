@@ -1612,21 +1612,14 @@ test('a task fires when its watched folder changes', async () => {
   runner.start(60_000)
   try {
     await new Promise((resolve) => setTimeout(resolve, 1000))
-    // Write repeatedly: a watcher that registered late (or a slow Windows
-    // event pump) could miss a single early write.
-    const iv = setInterval(() => {
-      try {
-        fs.writeFileSync(path.join(root, 'new.txt'), `changed ${Date.now()}\n`)
-      } catch {
-        // Folder may be mid-teardown; the next tick retries.
-      }
-    }, 1200)
-    try {
-      fs.writeFileSync(path.join(root, 'new.txt'), 'changed\n')
-      await waitUntil(() => sent >= 1, 'watch trigger to fire')
-    } finally {
-      clearInterval(iv)
+    // Write a few times, spaced past the watcher's debounce: a watcher that
+    // registered late (or a slow Windows event pump) could miss one write,
+    // but writes closer than the debounce would starve the trigger forever.
+    for (let attempt = 0; attempt < 6 && sent < 1; attempt++) {
+      fs.writeFileSync(path.join(root, 'new.txt'), `changed ${Date.now()}\n`)
+      await new Promise((resolve) => setTimeout(resolve, 2600))
     }
+    assert.ok(sent >= 1, 'watch trigger fired')
   } finally {
     runner.stop()
   }
