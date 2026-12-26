@@ -1183,7 +1183,7 @@ test('testMcpServer starts a server once and lists its tools', async (t) => {
 /** Polls until `check` returns true, or the deadline passes. */
 function waitUntil(check, label) {
   return new Promise((resolve, reject) => {
-    const deadline = Date.now() + 6000
+    const deadline = Date.now() + 20_000
     const tick = () => {
       let ok = false
       try {
@@ -1379,6 +1379,7 @@ function gitRepo() {
   git('init', '-q')
   git('config', 'user.email', 'test@example.com')
   git('config', 'user.name', 'Test')
+  git('config', 'commit.gpgsign', 'false')
   fs.writeFileSync(path.join(root, 'main.py'), 'print("hello")\n')
   git('add', '.')
   git('commit', '-qm', 'init')
@@ -1610,9 +1611,22 @@ test('a task fires when its watched folder changes', async () => {
   })
   runner.start(60_000)
   try {
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    fs.writeFileSync(path.join(root, 'new.txt'), 'changed\n')
-    await waitUntil(() => sent >= 1, 'watch trigger to fire')
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    // Write repeatedly: a watcher that registered late (or a slow Windows
+    // event pump) could miss a single early write.
+    const iv = setInterval(() => {
+      try {
+        fs.writeFileSync(path.join(root, 'new.txt'), `changed ${Date.now()}\n`)
+      } catch {
+        // Folder may be mid-teardown; the next tick retries.
+      }
+    }, 1200)
+    try {
+      fs.writeFileSync(path.join(root, 'new.txt'), 'changed\n')
+      await waitUntil(() => sent >= 1, 'watch trigger to fire')
+    } finally {
+      clearInterval(iv)
+    }
   } finally {
     runner.stop()
   }

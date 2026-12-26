@@ -57,7 +57,9 @@ export async function createDaemonWorktree(root: string, conversationId: string)
 
   try {
     const existing = (await git(root, ['worktree', 'list', '--porcelain'])).trim()
-    if (existing.split('\n').some((line) => line === `worktree ${wtPath}`)) {
+    // git prints forward slashes even on Windows; compare normalized paths.
+    const norm = (value: string) => value.replace(/\\/g, '/')
+    if (existing.split('\n').some((line) => line === `worktree ${norm(wtPath)}`)) {
       return { root, path: wtPath, branch, base }
     }
     const branches = (await git(root, ['branch', '--list', branch])).trim()
@@ -95,9 +97,19 @@ export async function mergeDaemonWorktree(info: DaemonWorktreeInfo): Promise<str
     if (pending) {
       const message = 'Hermes daemon changes'
       try {
-        await git(info.path, ['commit', '-qm', message])
+        await git(info.path, ['-c', 'commit.gpgsign=false', 'commit', '-qm', message])
       } catch {
-        await git(info.path, ['-c', 'user.name=Hermes', '-c', 'user.email=hermes@localhost', 'commit', '-qm', message])
+        await git(info.path, [
+          '-c',
+          'commit.gpgsign=false',
+          '-c',
+          'user.name=Hermes',
+          '-c',
+          'user.email=hermes@localhost',
+          'commit',
+          '-qm',
+          message,
+        ])
       }
     }
     const current = (await git(info.root, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim()
