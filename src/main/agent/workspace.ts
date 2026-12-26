@@ -126,6 +126,14 @@ export class Workspace {
     return text.length > MAX_READ ? `${text.slice(0, MAX_READ)}\n\n…cut off here. The file is ${text.length} characters long.` : text
   }
 
+  /** Raw bytes of a file in the folder (PDFs, audio, pictures), with the same containment as read(). */
+  readBytes(file: unknown): Buffer {
+    const full = this.resolve(file)
+    const stat = statOf(full)
+    if (!stat?.isFile()) throw new ChatError(`There’s no file at “${String(file)}”.`)
+    return fs.readFileSync(full)
+  }
+
   /** What a file holds right now, or null when it isn't there. Used to show a change before it happens. */
   readExisting(file: unknown): string | null {
     const full = this.resolve(file)

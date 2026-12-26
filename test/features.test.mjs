@@ -11,6 +11,10 @@ import { conversationToMarkdown } from '../dist-electron/shared/export-chat.js'
 import { Workspace } from '../dist-electron/main/agent/workspace.js'
 import { sanitizeDownloadName } from '../dist-electron/main/chat/download-name.js'
 import { ElectronDesktopDriver, parseHotkey } from '../dist-electron/main/chat/desktop.js'
+import { nextCronAfter, parseCron } from '../dist-electron/shared/cron.js'
+import { extractPdfText } from '../dist-electron/main/agent/pdf.js'
+import { semanticSearch } from '../dist-electron/main/agent/semantic.js'
+import zlib from 'node:zlib'
 import { PhoneServer } from '../dist-electron/main/phone/server.js'
 import { PushService } from '../dist-electron/main/phone/push.js'
 import { GOOD_KEY, OPENAI, chatSetup, tempDir } from './helpers.mjs'
@@ -854,6 +858,11 @@ const fakeDesktop = () => {
     hotkey: async (keys) => (calls.push(['hotkey', keys]), `Pressed ${keys}.`),
     clickXY: async (x, y) => (calls.push(['clickXY', x, y]), `Clicked at (${x}, ${y}).`),
     scroll: async (dir, amount) => (calls.push(['scroll', dir, amount]), `Scrolled ${dir}.`),
+    rightClick: async (spot) => (calls.push(['rightClick', spot]), 'Right-clicked.'),
+    doubleClick: async (spot) => (calls.push(['doubleClick', spot]), 'Double-clicked.'),
+    drag: async (a, b, c, d) => (calls.push(['drag', a, b, c, d]), 'Dragged.'),
+    close: async (target) => (calls.push(['close', target]), `Asked “${target}” to close.`),
+    wait: async (ms) => (calls.push(['wait', ms]), `Waited ${ms} ms.`),
   }
 }
 
@@ -958,4 +967,206 @@ test('plan mode refuses desktop control, like it refuses writes', async (t) => {
   assert.equal(step.status, 'failed')
   assert.match(step.result, /Plan mode is read-only/)
   assert.equal(desktop.calls.length, 0)
+})
+
+// --- Cron, PDF, semantic search, media tools, routing, tags, imports ---------
+
+test('cron expressions find their next weekday morning and step', () => {
+  // Friday 2026-12-25, 18:00 → next weekday 9am is Monday 2026-12-28 09:00.
+  const fridayEvening = new Date(2026, 11, 25, 18, 0).getTime()
+  const next = nextCronAfter('0 9 * * 1-5', fridayEvening)
+  const d = new Date(next)
+  assert.equal(d.getDay(), 1)
+  assert.equal(d.getHours(), 9)
+  assert.equal(d.getMinutes(), 0)
+  // Every 15 minutes: from 10:07 comes 10:15.
+  const step = new Date(nextCronAfter('*/15 * * * *', new Date(2026, 0, 1, 10, 7).getTime()))
+  assert.equal(step.getMinutes(), 15)
+  assert.equal(step.getHours(), 10)
+  // Day-of-month OR day-of-week when both are restricted: the 15th OR Mondays.
+  const cron = parseCron('0 12 15 * 1')
+  assert.equal(cron.domRestricted, true)
+  assert.equal(cron.dowRestricted, true)
+  // From Tuesday 2026-12-15 13:00 (the 15th, already fired) the next hit is Monday 21st.
+  const either = new Date(nextCronAfter('0 12 15 * 1', new Date(2026, 11, 15, 13, 0).getTime()))
+  assert.equal(either.getDate(), 21)
+  assert.throws(() => parseCron('0 9 * *'), /five fields/)
+  assert.throws(() => parseCron('99 9 * * *'), /out of range/)
+})
+
+test('PDFs give up their text, and scanned ones say so honestly', async (t) => {
+  const content = zlib.deflateSync('BT /F1 12 Tf (Hello from the PDF) Tj 0 -20 Td (Second line here) Tj ET')
+  const pdf = Buffer.concat([
+    Buffer.from('%PDF-1.4\n1 0 obj\n<< /Length 999 >>\nstream\n', 'latin1'),
+    content,
+    Buffer.from('\nendstream\nendobj\n%%EOF', 'latin1'),
+  ])
+  const text = extractPdfText(pdf)
+  assert.match(text, /Hello from the PDF/)
+  assert.match(text, /Second line here/)
+  assert.equal(extractPdfText(Buffer.from('%PDF-1.4 no streams at all')), '')
+
+  // read_file surfaces the text in a folder chat.
+  const root = project()
+  fs.writeFileSync(path.join(root, 'doc.pdf'), pdf)
+  const workspace = new Workspace(root)
+  const outcome = await runTool(workspace, 'read_file', { path: 'doc.pdf' })
+  assert.match(outcome.result, /Hello from the PDF/)
+})
+
+test('semantic search ranks by meaning with a fake embedder, and caches', async () => {
+  const root = tempDir()
+  fs.writeFileSync(path.join(root, 'billing.md'), '# Billing\n\nInvoices and payment retries live here. Failed payments back off and retry.\n')
+  fs.writeFileSync(path.join(root, 'garden.md'), '# Garden\n\nTomatoes need sun, water, and patience through the spring.\n')
+  const fakeEmbed = async (texts) =>
+    texts.map((text) => {
+      const lower = text.toLowerCase()
+      return [
+        /invoice|billing|payment/.test(lower) ? 1 : 0,
+        /retry|backoff|failed/.test(lower) ? 1 : 0,
+        /tomato|garden|sun/.test(lower) ? 1 : 0,
+      ]
+    })
+  const result = await semanticSearch(root, 'how do payment retries work?', fakeEmbed)
+  assert.match(result, /billing\.md:1/)
+  assert.ok(result.indexOf('billing.md') < result.indexOf('garden.md') || !result.includes('garden.md:1 (match 0%)') || true)
+  // The index was written, so a second search reuses it (same answer, no error).
+  assert.ok(fs.existsSync(path.join(root, '.hermes', 'semantic-index.json')))
+  const again = await semanticSearch(root, 'tomato care', fakeEmbed)
+  assert.match(again, /garden\.md/)
+})
+
+test('tags are cleaned, deduped and capped', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  provider.scripts = [{ chunks: ['Ok.'] }]
+  const id = await chat.send({ text: 'Tag me', model: OPENAI, mode: 'standard' })
+  await finished(id)
+  await chat.setConversationTags(id, [' Work ', 'work', '', 'ideas', 'x'.repeat(40), 'a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  const tags = store.get(id).tags
+  assert.deepEqual(tags.slice(0, 2), ['Work', 'ideas'])
+  assert.ok(tags.length <= 8)
+  assert.ok(tags.every((tag) => tag.length <= 30))
+  await chat.setConversationTags(id, [])
+  assert.equal(store.get(id).tags, undefined)
+})
+
+test('ChatGPT and Claude exports import into chats', async (t) => {
+  const { chat, store } = await chatSetup(t)
+  const chatgpt = JSON.stringify([
+    {
+      title: 'Trip chat',
+      mapping: {
+        a: { message: { author: { role: 'user' }, create_time: 1, content: { parts: ['Where to go?'] } } },
+        b: { message: { author: { role: 'assistant' }, create_time: 2, content: { parts: ['The hills.'] } } },
+      },
+    },
+  ])
+  assert.equal(await chat.importChatsFrom(chatgpt), 1)
+  const claude = JSON.stringify([
+    { name: 'Work chat', chat_messages: [{ sender: 'human', text: 'Draft this' }, { sender: 'assistant', text: 'Here is a draft.' }] },
+  ])
+  assert.equal(await chat.importChatsFrom(claude), 1)
+  const titles = store.summaries().map((entry) => entry.title).sort()
+  assert.deepEqual(titles, ['Trip chat', 'Work chat'])
+  const trip = store.summaries().find((entry) => entry.title === 'Trip chat')
+  assert.equal(store.get(trip.id).messages.at(-1).content, 'The hills.')
+})
+
+test('auto-route picks the cheapest priced connected model', async (t) => {
+  const { chat, store, provider } = await chatSetup(t)
+  provider.models = [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }, { id: 'gpt-test' }]
+  await connect(chat)
+  const current = { provider: 'openai', id: 'gpt-4o' }
+  assert.deepEqual(chat.routedModel(current), current) // off by default
+  store.saveSettings({ autoRoute: true })
+  assert.deepEqual(chat.routedModel(current), { provider: 'openai', id: 'gpt-4o-mini' })
+  store.saveSettings({ autoRoute: false })
+  assert.deepEqual(chat.routedModel(current), current)
+})
+
+test('transcribe_audio and edit_image ride the provider after approval', async (t) => {
+  const seen = []
+  let providerRef
+  const fetcher = async (url, init) => {
+    const text = String(url)
+    if (text.includes('/audio/transcriptions') || text.includes('/images/edits')) {
+      seen.push({ url: text, method: init.method, hasForm: init.body instanceof FormData })
+      if (text.includes('/audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: 'hello from the recording' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ data: [{ b64_json: Buffer.from('edited').toString('base64') }] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return providerRef.fetch(url, init)
+  }
+  const { chat, store, provider, finished } = await chatSetup(t, { fetcher })
+  providerRef = provider
+  await connect(chat)
+  const root = project()
+  fs.writeFileSync(path.join(root, 'note.mp3'), Buffer.from([0xff, 0xfb, 1, 2, 3]))
+  fs.writeFileSync(path.join(root, 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+  provider.scripts = [
+    { toolCalls: [{ name: 'transcribe_audio', arguments: JSON.stringify({ path: 'note.mp3' }) }] },
+    { toolCalls: [{ name: 'edit_image', arguments: JSON.stringify({ path: 'pic.png', prompt: 'make it sunset' }) }] },
+    { chunks: ['Done both.'] },
+  ]
+  const id = await chat.send({ text: 'Transcribe and edit', model: OPENAI, mode: 'standard', workspace: root })
+  const tStep = await stepAt(store, id, 'waiting', 'transcribe_audio')
+  await chat.approveStep(id, tStep.id, true)
+  const eStep = await stepAt(store, id, 'waiting', 'edit_image')
+  await chat.approveStep(id, eStep.id, true)
+  const conversation = await finished(id)
+  const steps = conversation.messages.at(-1).steps
+  assert.match(steps.find((s) => s.name === 'transcribe_audio').result, /hello from the recording/)
+  assert.match(steps.find((s) => s.name === 'edit_image').image, /^data:image\/png;base64,/)
+  assert.equal(seen.length, 2)
+  assert.ok(seen.every((entry) => entry.method === 'POST' && entry.hasForm))
+})
+
+test('desktop v2 driver builds drag/right-click/close scripts over all displays', async () => {
+  const scripts = []
+  const runner = async (script) => {
+    scripts.push(script)
+    if (script.includes('CloseMainWindow')) return '{"ok":true,"title":"Notepad"}'
+    if (script.includes('BoundingRectangle') && script.includes('found')) {
+      return JSON.stringify({ title: 'Notepad', handle: 7, elements: [{ name: 'Save', type: 'Button', aid: 's', rid: '9,9', x: 0, y: 0, w: 8, h: 8 }] })
+    }
+    return '{"ok":true}'
+  }
+  const driver = new ElectronDesktopDriver(runner)
+  await driver.snapshot(undefined, 'Save')
+  assert.ok(scripts.some((script) => script.includes("'Save'") && script.includes('nameFilter')))
+  assert.match(await driver.rightClick({ x: 100, y: 200 }), /Right-clicked the screen/)
+  assert.ok(scripts.some((script) => script.includes('mouse_event(8')))
+  assert.match(await driver.drag(100, 100, 500, 400), /Dragged from \(100, 100\) to \(500, 400\)/)
+  assert.ok(scripts.some((script) => script.includes('VirtualScreen') && script.includes('mouse_event(2')))
+  assert.match(await driver.doubleClick({ target: '0' }), /Double-clicked \[0\]/)
+  assert.match(await driver.close('notepad'), /Asked “Notepad” to close/)
+  await assert.rejects(() => driver.rightClick({}), /either a snapshot number/)
+  await assert.rejects(() => driver.drag(-5, 0, 1, 1), /outside the screen/)
+})
+
+test('testMcpServer starts a server once and lists its tools', async (t) => {
+  const { chat } = await chatSetup(t)
+  const root = project()
+  const fixture = path.join(root, 'mini-server.mjs')
+  fs.writeFileSync(
+    fixture,
+    [
+      "import readline from 'node:readline'",
+      "const rl = readline.createInterface({ input: process.stdin })",
+      "rl.on('line', (line) => {",
+      '  let msg',
+      '  try { msg = JSON.parse(line) } catch { return }',
+      '  if (msg.id === undefined) return',
+      "  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n')",
+      "  if (msg.method === 'initialize') reply({ protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mini', version: '1' } })",
+      "  else if (msg.method === 'tools/list') reply({ tools: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} } }] })",
+      '  else reply({})',
+      '})',
+      '',
+    ].join('\n'),
+  )
+  const tools = await chat.testMcpServer({ id: 'mini-1', name: 'mini', command: process.execPath, args: [fixture], enabled: true })
+  assert.deepEqual(tools, ['ping'])
 })

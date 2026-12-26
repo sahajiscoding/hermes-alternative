@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process'
 import { ChatError, type ToolDefinition } from '../chat/providers.js'
 import type { SearchProvider } from '../../shared/types.js'
 import type { DesktopDriver } from '../chat/desktop.js'
+import { extractPdfText } from './pdf.js'
+import { semanticSearch, type Embedder } from './semantic.js'
 import { MEMORY_PATH, SKILLS_DIR, skillSlug, type Change, type Workspace } from './workspace.js'
 
 /**
@@ -270,6 +272,7 @@ export const TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {
         target: { type: 'string', description: 'Part of a window’s title. Leave out for the focused window.' },
+        name: { type: 'string', description: 'Only list controls whose name contains this — find a button in a huge window. Numbers restart from the filtered list.' },
       },
     },
   },
@@ -340,6 +343,111 @@ export const TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: 'desktop_right_click',
+    description:
+      'Right-click a control by its snapshot number (target), or at normalized screen coordinates (x, y) — for context menus Hades-style. Menus appear in the app; screenshot to see them.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Snapshot number, e.g. "3".' },
+        x: { type: 'number', description: '0–1000 across all displays.' },
+        y: { type: 'number', description: '0–1000 down all displays.' },
+      },
+    },
+  },
+  {
+    name: 'desktop_double_click',
+    description:
+      'Double-click a control by its snapshot number (target), or at normalized screen coordinates (x, y) — open a file, launch from a desktop icon, word-select in text.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Snapshot number, e.g. "3".' },
+        x: { type: 'number', description: '0–1000 across all displays.' },
+        y: { type: 'number', description: '0–1000 down all displays.' },
+      },
+    },
+  },
+  {
+    name: 'desktop_drag',
+    description:
+      'Drag from one normalized screen point to another (0–1000) — move windows by their title bars, rearrange icons, scrub timelines, draw selection boxes.',
+    parameters: {
+      type: 'object',
+      properties: {
+        fromX: { type: 'number' },
+        fromY: { type: 'number' },
+        toX: { type: 'number' },
+        toY: { type: 'number' },
+      },
+      required: ['fromX', 'fromY', 'toX', 'toY'],
+    },
+  },
+  {
+    name: 'desktop_close',
+    description:
+      'Ask an app to close, by part of its window title or its process name (like "notepad"). Apps with unsaved work may ask first — the user approves the call.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Window title part or app name.' },
+      },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'desktop_wait',
+    description:
+      'Pause for a moment (milliseconds) while an app opens, renders, or a menu settles. Usually unnecessary — tools already return fresh snapshots — but useful after desktop_launch of a slow app.',
+    parameters: {
+      type: 'object',
+      properties: {
+        ms: { type: 'number', description: 'How long to wait, capped at 30 seconds.' },
+      },
+      required: ['ms'],
+    },
+  },
+  {
+    name: 'semantic_search',
+    description:
+      'Search this folder by meaning rather than exact text: “where do we handle payment retries?” finds the relevant code and docs even when the words differ. Returns file:line chunks; read_file the exact lines after. Needs an OpenAI-compatible provider with an embeddings endpoint.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What you’re looking for, in plain words.' },
+        limit: { type: 'number', description: 'How many chunks to return. Leave out for a handful.' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'edit_image',
+    description:
+      'Edit a picture from a text prompt: give “path” (a picture file in this folder) or leave it out to edit the latest image in this chat (a screenshot or generated picture). Returns the edited image inline. The user approves first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'What to change, e.g. “make the sky sunset-orange”.' },
+        path: { type: 'string', description: 'Picture file in the folder. Leave out to edit the chat’s latest image.' },
+        model: { type: 'string', description: 'Image model override. Leave out normally.' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'transcribe_audio',
+    description:
+      'Transcribe an audio file from this folder (mp3, wav, m4a, ogg, flac, webm; up to 25 MB) to text through the connected provider. The user approves first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Audio file in the folder.' },
+        model: { type: 'string', description: 'Transcription model. Leave out for the default.' },
+      },
+      required: ['path'],
+    },
+  },
+  {
     name: 'browser_close',
     description: 'Close the Hermes browser window. The user approves first.',
     parameters: { type: 'object', properties: {} },
@@ -370,6 +478,8 @@ export const PERMISSION_TOOLS = new Set([
   'app_screenshot',
   'create_image',
   'web_search',
+  'edit_image',
+  'transcribe_audio',
   'desktop_launch',
   'desktop_snapshot',
   'desktop_click',
@@ -377,6 +487,10 @@ export const PERMISSION_TOOLS = new Set([
   'desktop_hotkey',
   'desktop_click_xy',
   'desktop_scroll',
+  'desktop_right_click',
+  'desktop_double_click',
+  'desktop_drag',
+  'desktop_close',
 ])
 
 export interface ToolOutcome extends Partial<Change> {
@@ -396,6 +510,8 @@ export interface RunToolDeps {
   fetchFn?: typeof fetch
   /** Native app control for desktop_* tools, when this build has it. */
   desktop?: DesktopDriver
+  /** Embeddings for semantic_search, when the provider offers them. */
+  embed?: Embedder
 }
 
 export async function runTool(
@@ -421,6 +537,15 @@ export async function runTool(
 
   if (name === 'read_file') {
     const path = need(input.path, 'path')
+    if (/\.pdf$/i.test(path)) {
+      const text = extractPdfText(workspace.readBytes(path))
+      if (!text) {
+        throw new ChatError(
+          `“${path}” has no readable text layer (it may be scanned images). OCR it with run_command, or tell the user it can’t be read as text.`,
+        )
+      }
+      return { path, result: text.length > 30_000 ? `${text.slice(0, 30_000)}\n\n…cut off here. The PDF’s text is ${text.length} characters long; read a page range with run_command if you need more.` : text }
+    }
     return { path, result: workspace.read(path) }
   }
 
@@ -449,12 +574,26 @@ export async function runTool(
     return { result: await searchWeb(need(input.query, 'query'), input.count, deps) }
   }
 
+  if (name === 'semantic_search') {
+    if (!deps?.embed) {
+      throw new ChatError(
+        'Semantic search needs embeddings from an OpenAI-compatible provider (OpenAI, OpenRouter, a local server…). Claude models have no embeddings endpoint — switch models, or use search_files for exact text.',
+      )
+    }
+    return { result: await semanticSearch(workspace.root, need(input.query, 'query'), deps.embed, typeof input.limit === 'number' ? input.limit : 8) }
+  }
+
   if (name.startsWith('desktop_')) {
     const desktop = deps?.desktop
     if (!desktop) throw new ChatError('Controlling apps directly is not available in this build.')
     if (name === 'desktop_launch') return { result: await desktop.launch(need(input.app, 'app')) }
     if (name === 'desktop_snapshot') {
-      return { result: await desktop.snapshot(typeof input.target === 'string' && input.target.trim() ? input.target : undefined) }
+      return {
+        result: await desktop.snapshot(
+          typeof input.target === 'string' && input.target.trim() ? input.target : undefined,
+          typeof input.name === 'string' && input.name.trim() ? input.name : undefined,
+        ),
+      }
     }
     if (name === 'desktop_click') return { result: await desktop.click(need(input.target, 'target')) }
     if (name === 'desktop_type') {
@@ -474,6 +613,20 @@ export async function runTool(
         ),
       }
     }
+    if (name === 'desktop_right_click') return { result: await desktop.rightClick(spotOf(input)) }
+    if (name === 'desktop_double_click') return { result: await desktop.doubleClick(spotOf(input)) }
+    if (name === 'desktop_drag') {
+      return {
+        result: await desktop.drag(
+          numberOr(input.fromX, 'fromX'),
+          numberOr(input.fromY, 'fromY'),
+          numberOr(input.toX, 'toX'),
+          numberOr(input.toY, 'toY'),
+        ),
+      }
+    }
+    if (name === 'desktop_close') return { result: await desktop.close(need(input.target, 'target')) }
+    if (name === 'desktop_wait') return { result: await desktop.wait(numberOr(input.ms, 'ms')) }
     throw new ChatError(`There’s no tool called “${name}”.`)
   }
 
@@ -591,6 +744,15 @@ function readTodos(value: unknown): Todo[] {
 function timeoutOf(value: unknown): number {
   const seconds = typeof value === 'number' && Number.isFinite(value) ? value : DEFAULT_TIMEOUT_S
   return Math.min(Math.max(seconds, 1), MAX_TIMEOUT_S)
+}
+
+/** A click spot from tool input: a snapshot number, or coordinates. */
+function spotOf(input: Record<string, unknown>): { target?: string; x?: number; y?: number } {
+  return {
+    target: typeof input.target === 'string' && input.target.trim() ? input.target : undefined,
+    x: typeof input.x === 'number' ? input.x : undefined,
+    y: typeof input.y === 'number' ? input.y : undefined,
+  }
 }
 
 /** A numeric tool argument, or a plain-spoken refusal the model can act on. */

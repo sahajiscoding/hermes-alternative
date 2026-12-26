@@ -111,6 +111,8 @@ export interface ScheduledTask {
   id: string
   prompt: string
   everyMinutes: number
+  /** Five-field cron expression ("0 9 * * 1-5"). When set, it replaces everyMinutes. */
+  cron?: string
   folder: string | null
   model: ModelRef
   mode: ChatMode
@@ -119,6 +121,16 @@ export interface ScheduledTask {
   /** Epoch ms of the next run. */
   nextRunAt: number
   lastRunAt?: number
+}
+
+/** One scheduled-task firing, kept so the user can see what ran and open it. */
+export interface TaskRun {
+  taskId: string
+  /** The prompt as it was when this run started. */
+  prompt: string
+  at: number
+  conversationId: string | null
+  error?: string
 }
 
 export interface ArtifactFile {
@@ -158,6 +170,8 @@ export interface ConversationSummary {
   id: string
   title: string
   pinned: boolean
+  /** User labels for finding chats again ("work", "trips"). */
+  tags?: string[]
   createdAt: number
   updatedAt: number
   /** True while a reply is streaming. */
@@ -213,6 +227,10 @@ export interface Settings {
   tasks?: ScheduledTask[]
   /** Per-model price overrides (USD per 1M tokens), keyed by model id, over the built-in estimates. */
   modelPricing?: Record<string, PricePer1M>
+  /** Recent scheduled-task firings, newest first. */
+  taskRuns?: TaskRun[]
+  /** Let Hermes pick the cheapest connected model for compaction, helpers and scheduled tasks. */
+  autoRoute?: boolean
   /** Tool servers (MCP) the user configured. Their tools join folder chats by name. */
   mcpServers?: McpServerConfig[]
   /** Which web search service `web_search` uses, when a key has been saved for it. */
@@ -312,6 +330,7 @@ export interface ChatApi {
   setPlan(conversationId: string, plan: boolean): Promise<void>
   /** Copies a chat up to and including one message, and opens the copy. Resolves with its id. */
   forkConversation(conversationId: string, messageId: string): Promise<string>
+  setConversationTags(conversationId: string, tags: string[]): Promise<void>
 }
 
 /** Calls only the desktop window may make. */
@@ -351,6 +370,12 @@ export interface DesktopApi {
   folderDiff(folder: string): Promise<string>
   /** Asks where to save a text file, then writes it. Resolves false when cancelled. */
   saveTextFile(name: string, content: string): Promise<boolean>
+  /** Snapshots a window (or the screen) as a JPEG data URL, for the screen-watch toggle. Desktop only. */
+  captureScreen(target?: string): Promise<string | null>
+  /** Starts a configured MCP server once and lists its tools, for the Settings test button. Desktop only. */
+  testMcpServer(server: McpServerConfig): Promise<string[]>
+  /** Renders HTML to a real PDF and asks where to save it. Desktop only. */
+  saveChatPdf(name: string, html: string): Promise<boolean>
   /** Every chat as one JSON backup string, for saveTextFile. */
   exportAllChats(): Promise<string>
   /** Asks for a backup file and brings its chats back. Resolves with how many were imported. */
@@ -373,6 +398,7 @@ export const CHAT_METHODS = [
   'approveStep',
   'setPlan',
   'forkConversation',
+  'setConversationTags',
 ] as const satisfies readonly (keyof ChatApi)[]
 
 export const DESKTOP_METHODS = [
@@ -396,6 +422,9 @@ export const DESKTOP_METHODS = [
   'listWorkspaceSkills',
   'folderDiff',
   'saveTextFile',
+  'captureScreen',
+  'testMcpServer',
+  'saveChatPdf',
   'exportAllChats',
   'importChats',
   'setWebSearchKey',

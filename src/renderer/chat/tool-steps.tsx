@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AppWindow, ArrowUpDown, Bot, Brain, Camera, Check, ChevronRight, Command, Crosshair, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Pencil, Search, Sparkles, Terminal, Undo2, X } from 'lucide-react'
+import { AppWindow, ArrowUpDown, AudioLines, Bot, Brain, Camera, Check, ChevronRight, Clock, Command, Crosshair, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Move, Pencil, Search, Sparkles, SquareMousePointer, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
 import { lineDiff, onlyChanges } from '../lib/diff'
 import { cn } from '../lib/utils'
@@ -78,6 +78,14 @@ const ICONS: Record<string, typeof FileText> = {
   desktop_hotkey: Command,
   desktop_click_xy: Crosshair,
   desktop_scroll: ArrowUpDown,
+  desktop_right_click: SquareMousePointer,
+  desktop_double_click: MousePointerClick,
+  desktop_drag: Move,
+  desktop_close: X,
+  desktop_wait: Clock,
+  semantic_search: Search,
+  edit_image: ImagePlus,
+  transcribe_audio: AudioLines,
 }
 
 const VERBS: Record<string, string> = {
@@ -109,6 +117,14 @@ const VERBS: Record<string, string> = {
   desktop_hotkey: 'Pressed',
   desktop_click_xy: 'Clicked the screen at',
   desktop_scroll: 'Scrolled',
+  desktop_right_click: 'Right-clicked',
+  desktop_double_click: 'Double-clicked',
+  desktop_drag: 'Dragged',
+  desktop_close: 'Closed',
+  desktop_wait: 'Waited',
+  semantic_search: 'Searched by meaning in',
+  edit_image: 'Edited an image',
+  transcribe_audio: 'Transcribed',
 }
 
 /** The files a reply touched, and any change still waiting for an answer. */
@@ -187,6 +203,22 @@ function Step({
                                         ? `${String(step.input.x ?? '?')}, ${String(step.input.y ?? '?')}`
                                         : step.name === 'desktop_scroll'
                                           ? String(step.input.direction ?? '')
+                                          : step.name === 'desktop_right_click' || step.name === 'desktop_double_click'
+                                            ? step.input.target != null
+                                              ? `[${String(step.input.target)}]`
+                                              : `${String(step.input.x ?? '?')}, ${String(step.input.y ?? '?')}`
+                                            : step.name === 'desktop_drag'
+                                              ? `from ${String(step.input.fromX ?? '?')}, ${String(step.input.fromY ?? '?')} to ${String(step.input.toX ?? '?')}, ${String(step.input.toY ?? '?')}`
+                                              : step.name === 'desktop_close'
+                                                ? String(step.input.target ?? '')
+                                                : step.name === 'desktop_wait'
+                                                  ? `${String(step.input.ms ?? '')} ms`
+                                                  : step.name === 'semantic_search'
+                                                    ? `“${String(step.input.query ?? '')}”`
+                                                    : step.name === 'edit_image'
+                                                      ? `“${String(step.input.prompt ?? '')}”`
+                                                      : step.name === 'transcribe_audio'
+                                                        ? String(step.input.path ?? '')
                               : step.name.startsWith('mcp_')
                                 ? step.name.replace(/^mcp_/, '').replace(/_/g, ' ')
                         : `${VERBS[step.name] ?? step.name} ${name ?? 'the folder'}`
@@ -215,6 +247,8 @@ function Step({
                   step.name === 'web_search' ||
                   step.name === 'app_screenshot' ||
                   step.name === 'create_image' ||
+                  step.name === 'edit_image' ||
+                  step.name === 'transcribe_audio' ||
                   step.name.startsWith('desktop_') ||
                   step.name.startsWith('mcp_')
                 ? 'Not done: '
@@ -305,6 +339,12 @@ const PERMISSION_NAMES = new Set([
   'desktop_hotkey',
   'desktop_click_xy',
   'desktop_scroll',
+  'desktop_right_click',
+  'desktop_double_click',
+  'desktop_drag',
+  'desktop_close',
+  'edit_image',
+  'transcribe_audio',
 ])
 
 /** The words for asking before a step happens, by what kind of step it is. */
@@ -323,8 +363,11 @@ function approvalWords(step: ToolStep): { question: string; yes: string; no: str
   if (step.name === 'desktop_launch') return { question: 'Open this app?', yes: 'Open it', no: 'Don’t open it' }
   if (step.name === 'desktop_snapshot')
     return { question: 'Let Hermes read this window’s controls?', yes: 'Show them', no: 'Don’t show them' }
+  if (step.name === 'desktop_close') return { question: 'Close this app?', yes: 'Close it', no: 'Don’t close it' }
   if (step.name.startsWith('desktop_'))
     return { question: 'Let Hermes do this in your app?', yes: 'Allow it', no: 'Don’t allow it' }
+  if (step.name === 'edit_image') return { question: 'Edit this image?', yes: 'Edit it', no: 'Don’t edit it' }
+  if (step.name === 'transcribe_audio') return { question: 'Transcribe this audio?', yes: 'Transcribe', no: 'Don’t transcribe' }
   return { question: 'Let this change be made?', yes: 'Make the change', no: 'Don’t change it' }
 }
 

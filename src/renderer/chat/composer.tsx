@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { ArrowUp, Bot, Check, ChevronDown, CircleHelp, Clock, Download, FileText, FolderOpen, GitBranch, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, WandSparkles, X } from 'lucide-react'
+import { ArrowLeftRight, ArrowUp, AudioLines, Bot, Check, ChevronDown, CircleHelp, Clock, Download, Eye, FileText, FolderOpen, GitBranch, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, WandSparkles, X } from 'lucide-react'
 import type { Attachment, ChatMode, SkillInfo } from '../../shared/types'
 import { MODES, modeInfo } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -63,6 +63,16 @@ interface Props {
   commands?: SlashCommand[]
   /** The folder's skills, offered as `/skill-name` commands. Desktop folder chats only. */
   loadSkills?: () => Promise<SkillInfo[]>
+  /** Hands-free voice conversation loop, owned by the chat screen. */
+  voiceOn?: boolean
+  onVoiceToggle?: () => void
+  /** Screen-watch: a fresh screenshot rides along with each message. Desktop only. */
+  watchOn?: boolean
+  watchImage?: string | null
+  onWatchToggle?: (on: boolean) => void
+  /** Arena mode: the same message also goes to a second model. */
+  compareOn?: boolean
+  onCompareToggle?: () => void
 }
 
 export function Composer({
@@ -82,6 +92,13 @@ export function Composer({
   mentionApi,
   commands,
   loadSkills,
+  voiceOn,
+  onVoiceToggle,
+  watchOn,
+  watchImage,
+  onWatchToggle,
+  compareOn,
+  onCompareToggle,
 }: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
@@ -299,7 +316,11 @@ export function Composer({
     input.current?.focus()
   }
 
-  const ready = (Boolean(text.trim()) || attachments.length > 0) && !blocked && !sending
+  const ready = (Boolean(text.trim()) || attachments.length > 0 || Boolean(watchImage)) && !blocked && !sending
+  /** What actually goes out: the watched screen (when on) ahead of any picked files. */
+  const outgoing: Attachment[] = watchImage
+    ? [{ kind: 'image', name: 'Live screen', size: 0, dataUrl: watchImage }, ...attachments]
+    : attachments
   const send = async () => {
     // A message that is exactly a built-in command runs it instead of sending —
     // `/compact` then Enter works even with the menu closed.
@@ -315,7 +336,7 @@ export function Composer({
     if (!ready) return
     // While Hermes is replying, the message waits its turn instead of being refused.
     if (busy) {
-      setQueued((queue) => [...queue, { text: text.trim(), attachments }])
+      setQueued((queue) => [...queue, { text: text.trim(), attachments: outgoing }])
       change('')
       setAttachments([])
       setMention(null)
@@ -323,9 +344,10 @@ export function Composer({
       return
     }
     setSending(true)
-    const sent = await onSend(text.trim(), attachments, plan)
+    const sent = await onSend(text.trim(), outgoing, plan)
     setSending(false)
     // A failed send leaves the draft and its files where they were.
+    if (sent && watchImage) onWatchToggle?.(false)
     if (sent) {
       change('')
       setAttachments([])
@@ -507,6 +529,28 @@ export function Composer({
           )}
         </div>
       )}
+      {watchOn && (
+        <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2">
+          <span className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-blue/40 bg-blue/10 py-0.5 pr-1 pl-1.5 text-xs">
+            {watchImage ? (
+              <img src={watchImage} alt="" className="size-6 rounded object-cover" />
+            ) : (
+              <Eye className="size-3.5 animate-pulse text-blue" />
+            )}
+            <span className="truncate">
+              {watchImage ? 'Live screen rides along with your next message' : 'Watching your screen — grabbing the first snapshot…'}
+            </span>
+            <button
+              type="button"
+              aria-label="Stop watching the screen"
+              onClick={() => onWatchToggle?.(false)}
+              className="grid size-5 shrink-0 place-items-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <X className="size-3" />
+            </button>
+          </span>
+        </div>
+      )}
       {queued.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2" aria-label="Queued messages">
           <span className="text-xs text-muted">Queued — sends when Hermes finishes:</span>
@@ -570,6 +614,51 @@ export function Composer({
           <ListChecks className="size-4" />
           <span className="max-sm:hidden">Plan</span>
         </button>
+        {onVoiceToggle && (
+          <button
+            type="button"
+            onClick={onVoiceToggle}
+            aria-pressed={Boolean(voiceOn)}
+            title={voiceOn ? 'Voice conversation on — tap to stop. Hermes listens, answers out loud, and listens again.' : 'Talk hands-free: Hermes listens, answers out loud, and keeps listening.'}
+            className={cn(
+              'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:py-2',
+              voiceOn ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
+            )}
+          >
+            <AudioLines className="size-4" />
+            <span className="max-sm:hidden">Voice</span>
+          </button>
+        )}
+        {onWatchToggle && (
+          <button
+            type="button"
+            onClick={() => onWatchToggle(!watchOn)}
+            aria-pressed={Boolean(watchOn)}
+            title={watchOn ? 'Screen watch is on — a fresh screenshot rides along with each message. Tap to stop.' : 'Watch the screen: a fresh screenshot attaches to each message you send.'}
+            className={cn(
+              'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:py-2',
+              watchOn ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
+            )}
+          >
+            <Eye className="size-4" />
+            <span className="max-sm:hidden">Watch</span>
+          </button>
+        )}
+        {onCompareToggle && (
+          <button
+            type="button"
+            onClick={onCompareToggle}
+            aria-pressed={Boolean(compareOn)}
+            title={compareOn ? 'Compare is on — each message also goes to the second model. Tap to turn it off.' : 'Compare two models: send the same message to a second model and keep the better answer.'}
+            className={cn(
+              'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:py-2',
+              compareOn ? 'border-blue/50 bg-blue/10 text-blue' : 'border-line text-muted hover:text-ink',
+            )}
+          >
+            <ArrowLeftRight className="size-4" />
+            <span className="max-sm:hidden">Compare</span>
+          </button>
+        )}
         <div className="ml-auto flex shrink-0 items-center gap-3">
           <button
             type="button"
