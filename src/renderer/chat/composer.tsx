@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { ArrowUp, Check, ChevronDown, FileText, ListChecks, Mic, Paperclip, Square, X } from 'lucide-react'
-import type { Attachment, ChatMode } from '../../shared/types'
+import { ArrowUp, Check, ChevronDown, CircleHelp, FileText, FolderOpen, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, X } from 'lucide-react'
+import type { Attachment, ChatMode, SkillInfo } from '../../shared/types'
 import { MODES, modeInfo } from '../lib/models'
 import { cn } from '../lib/utils'
 import { MenuItem, Stripe, popupClass } from '../ui'
@@ -9,6 +9,30 @@ import { pickerClass } from './model-picker'
 import { MiniStamp, Stamp } from './stamp'
 
 const touch = window.matchMedia('(pointer: coarse)').matches
+
+const COMMAND_ICONS = {
+  plan: ListChecks,
+  compact: Minimize2,
+  new: SquarePen,
+  folder: FolderOpen,
+  settings: Settings,
+  help: CircleHelp,
+  skill: Sparkles,
+} as const
+
+export type SlashIcon = keyof typeof COMMAND_ICONS
+
+/** A `/` command the slash menu can run. Skills arrive with a `skillPath` and attach instead. */
+export interface SlashCommand {
+  id: string
+  /** Without the slash, e.g. `compact`. */
+  name: string
+  description: string
+  icon: SlashIcon
+  run: () => void | Promise<unknown>
+  /** Set for skills: the file to attach rather than a callback to run. */
+  skillPath?: string
+}
 
 interface Props {
   /** Dressed as an envelope with the mode's stamp on it, for the start of a chat. */
@@ -30,6 +54,10 @@ interface Props {
   onPlanToggle: () => void
   /** @-mentions into the chat's folder. Absent on phones and folderless chats. */
   mentionApi?: { list: () => Promise<string[]>; read: (path: string) => Promise<string> }
+  /** Built-in `/` commands (plan, compact, new…). */
+  commands?: SlashCommand[]
+  /** The folder's skills, offered as `/skill-name` commands. Desktop folder chats only. */
+  loadSkills?: () => Promise<SkillInfo[]>
 }
 
 export function Composer({
@@ -47,6 +75,8 @@ export function Composer({
   plan,
   onPlanToggle,
   mentionApi,
+  commands,
+  loadSkills,
 }: Props) {
   const [text, setText] = useState(initialText)
   const [sending, setSending] = useState(false)
@@ -58,6 +88,10 @@ export function Composer({
   const [mentionFiles, setMentionFiles] = useState<string[]>([])
   const [mentionIndex, setMentionIndex] = useState(0)
   const mentionCache = useRef<string[] | null>(null)
+  const [slash, setSlash] = useState<{ query: string } | null>(null)
+  const [slashIndex, setSlashIndex] = useState(0)
+  const [skillList, setSkillList] = useState<SkillInfo[]>([])
+  const skillCache = useRef<SkillInfo[] | null>(null)
   const [listening, setListening] = useState(false)
   const recognition = useRef<SpeechRecognitionLike | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -189,8 +223,88 @@ export function Composer({
     })
   }
 
+  // Slash commands: a `/word` at the very start of the message opens the menu.
+  // Built-ins run an action; skills attach their file, like an @-mention.
+  const detectSlash = (value: string, caret: number) => {
+    if (!commands?.length && !loadSkills) return
+    const match = value.slice(0, caret).match(/^\/([\w-]*)$/)
+    if (!match) {
+      if (slash) setSlash(null)
+      return
+    }
+    if (!skillCache.current && loadSkills) {
+      void loadSkills()
+        .then((skills) => {
+          skillCache.current = skills
+          setSkillList(skills)
+        })
+        .catch(() => setSkillList([]))
+    }
+    setSlash({ query: match[1] })
+    setSlashIndex(0)
+    setMention(null)
+  }
+
+  const slashOptions = useMemo(() => {
+    if (!slash) return []
+    const query = slash.query.toLowerCase()
+    const matches = (name: string, description: string) =>
+      !query || name.toLowerCase().includes(query) || description.toLowerCase().includes(query)
+    const builtins = (commands ?? []).filter((command) => matches(command.name, command.description))
+    const skills: SlashCommand[] = skillList
+      .filter((skill) => matches(skillSlug(skill.name), skill.description))
+      .map((skill) => ({
+        id: `skill:${skill.path}`,
+        name: skillSlug(skill.name),
+        description: skill.description,
+        icon: 'skill' as const,
+        skillPath: skill.path,
+        run: () => {},
+      }))
+    return [...builtins, ...skills].slice(0, 8)
+  }, [slash, commands, skillList])
+
+  const runSlashCommand = async (command: SlashCommand) => {
+    const caret = input.current?.selectionStart ?? text.length
+    setSlash(null)
+    if (command.skillPath && mentionApi) {
+      let content: string
+      try {
+        content = await mentionApi.read(command.skillPath)
+      } catch {
+        setAttachError(`Couldn’t read the skill “${command.name}” from the folder.`)
+        return
+      }
+      const insertion = `/${command.name} `
+      change(insertion + text.slice(caret))
+      setAttachments((prev) =>
+        [...prev, { name: command.skillPath!, kind: 'text' as const, size: content.length, content }].slice(0, 10),
+      )
+      requestAnimationFrame(() => {
+        input.current?.focus()
+        input.current?.setSelectionRange(insertion.length, insertion.length)
+      })
+      return
+    }
+    // The `/word` token goes; whatever followed the caret stays.
+    change(text.slice(caret))
+    await command.run()
+    input.current?.focus()
+  }
+
   const ready = (Boolean(text.trim()) || attachments.length > 0) && !busy && !blocked && !sending
   const send = async () => {
+    // A message that is exactly a built-in command runs it instead of sending —
+    // `/compact` then Enter works even with the menu closed.
+    const exact = commands?.find(
+      (command) => !command.skillPath && `/${command.name}` === text.trim().toLowerCase(),
+    )
+    if (exact && attachments.length === 0) {
+      setSlash(null)
+      change('')
+      await exact.run()
+      return
+    }
     if (!ready) return
     setSending(true)
     const sent = await onSend(text.trim(), attachments, plan)
@@ -200,6 +314,7 @@ export function Composer({
       change('')
       setAttachments([])
       setMention(null)
+      setSlash(null)
     }
   }
 
@@ -238,9 +353,13 @@ export function Composer({
         value={text}
         onChange={(event) => {
           change(event.target.value)
+          detectSlash(event.target.value, event.target.selectionStart ?? event.target.value.length)
           detectMention(event.target.value, event.target.selectionStart ?? event.target.value.length)
         }}
-        onSelect={(event) => detectMention(text, event.currentTarget.selectionStart ?? text.length)}
+        onSelect={(event) => {
+          detectSlash(text, event.currentTarget.selectionStart ?? text.length)
+          detectMention(text, event.currentTarget.selectionStart ?? text.length)
+        }}
         onPaste={(event) => {
           if (event.clipboardData.files.length) {
             event.preventDefault()
@@ -248,6 +367,27 @@ export function Composer({
           }
         }}
         onKeyDown={(event) => {
+          if (slash && slashOptions.length > 0) {
+            if (event.key === 'ArrowDown') {
+              event.preventDefault()
+              setSlashIndex((index) => Math.min(index + 1, slashOptions.length - 1))
+              return
+            }
+            if (event.key === 'ArrowUp') {
+              event.preventDefault()
+              setSlashIndex((index) => Math.max(index - 1, 0))
+              return
+            }
+            if (event.key === 'Enter' || event.key === 'Tab') {
+              event.preventDefault()
+              void runSlashCommand(slashOptions[slashIndex] ?? slashOptions[0])
+              return
+            }
+          }
+          if (slash && event.key === 'Escape') {
+            setSlash(null)
+            return
+          }
           if (mention && mentionOptions.length > 0) {
             if (event.key === 'ArrowDown') {
               event.preventDefault()
@@ -279,6 +419,40 @@ export function Composer({
           envelope && 'pr-24 text-lg/7 sm:pr-28',
         )}
       />
+      {slash && (
+        <div className="mx-3 mb-1 max-h-56 overflow-y-auto rounded-xl border border-line bg-raised p-1 shadow-lg" role="listbox" aria-label="Commands">
+          {slashOptions.length === 0 ? (
+            <p className="px-2 py-1.5 text-sm text-muted">No commands match “/{slash.query}”.</p>
+          ) : (
+            slashOptions.map((command, index) => {
+              const Icon = COMMAND_ICONS[command.icon]
+              return (
+                <button
+                  key={command.id}
+                  type="button"
+                  role="option"
+                  aria-selected={index === slashIndex}
+                  onMouseDown={(event) => {
+                    event.preventDefault()
+                    void runSlashCommand(command)
+                  }}
+                  onMouseEnter={() => setSlashIndex(index)}
+                  className={cn(
+                    'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm',
+                    index === slashIndex && 'bg-hover',
+                  )}
+                >
+                  <Icon className="size-4 shrink-0 text-muted" />
+                  <span className="shrink-0 font-medium">/{command.name}</span>
+                  <span className="truncate text-muted">{command.description}</span>
+                  {command.skillPath && <span className="ml-auto shrink-0 text-xs text-muted">skill</span>}
+                </button>
+              )
+            })
+          )}
+          <p className="px-2 pt-1.5 pb-1 text-xs text-muted">Enter runs it · Esc closes · skills come from this folder</p>
+        </div>
+      )}
       {mention && (
         <div className="mx-3 mb-1 max-h-48 overflow-y-auto rounded-xl border border-line bg-raised p-1 shadow-lg" role="listbox" aria-label="Files in this chat’s folder">
           {mentionOptions.length === 0 ? (
@@ -481,4 +655,12 @@ function readDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('read failed'))
     reader.readAsDataURL(file)
   })
+}
+
+/** "Cut a Release!" → "cut-a-release", the way it would be typed after the slash. */
+function skillSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
 }

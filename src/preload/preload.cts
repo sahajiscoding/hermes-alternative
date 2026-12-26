@@ -42,6 +42,7 @@ const methods = [
   'compactConversation',
   'listWorkspaceFiles',
   'readWorkspaceFile',
+  'listWorkspaceSkills',
   'setPlan',
 ]
 

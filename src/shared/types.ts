@@ -105,6 +105,13 @@ export interface ChatMessage {
   steps?: ToolStep[]
 }
 
+export interface SkillInfo {
+  name: string
+  description: string
+  /** Path inside the folder, e.g. `.hermes/skills/cut-a-release/SKILL.md`. */
+  path: string
+}
+
 export interface ConversationSummary {
   id: string
   title: string
@@ -284,6 +291,8 @@ export interface DesktopApi {
   listWorkspaceFiles(folder: string): Promise<string[]>
   /** One file's contents for an @-mention. Capped; refuses paths outside the folder. */
   readWorkspaceFile(folder: string, path: string): Promise<string>
+  /** The folder's skills, for `/` commands in the composer. */
+  listWorkspaceSkills(folder: string): Promise<SkillInfo[]>
 }
 
 export const CHAT_METHODS = [
@@ -319,6 +328,7 @@ export const DESKTOP_METHODS = [
   'compactConversation',
   'listWorkspaceFiles',
   'readWorkspaceFile',
+  'listWorkspaceSkills',
 ] as const satisfies readonly (keyof DesktopApi)[]
 
 export type Subscribe = (listener: (event: AppEvent) => void) => () => void

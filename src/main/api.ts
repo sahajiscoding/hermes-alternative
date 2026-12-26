@@ -71,6 +71,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder 
     compactConversation: (...args) => chat.compactConversation(...args),
     listWorkspaceFiles: async (...args) => chat.listWorkspaceFiles(...args),
     readWorkspaceFile: async (...args) => chat.readWorkspaceFile(...args),
+    listWorkspaceSkills: async (...args) => chat.listWorkspaceSkills(...args),
   }
 
   // Phones talk plain HTTP on the local network, so they only get what the chat needs.

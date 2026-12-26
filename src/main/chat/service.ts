@@ -13,6 +13,7 @@ import type {
   ReplyOptions,
   SendInput,
   ToolStep,
+  SkillInfo,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
 import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
@@ -296,6 +297,11 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
   /** Paths inside a folder, for @-mentions. Refuses folders that can't be opened. */
   listWorkspaceFiles(folder: string): string[] {
     return openWorkspace(folder).glob('**/*')
+  }
+
+  /** The folder's skills for `/` commands. Refuses folders that can't be opened. */
+  listWorkspaceSkills(folder: string): SkillInfo[] {
+    return openWorkspace(folder).skills()
   }
 
   /** One file's contents for an @-mention, capped. Paths outside the folder are refused. */
