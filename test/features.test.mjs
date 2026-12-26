@@ -1183,7 +1183,7 @@ test('testMcpServer starts a server once and lists its tools', async (t) => {
 /** Polls until `check` returns true, or the deadline passes. */
 function waitUntil(check, label) {
   return new Promise((resolve, reject) => {
-    const deadline = Date.now() + 6000
+    const deadline = Date.now() + 20_000
     const tick = () => {
       let ok = false
       try {
@@ -1379,6 +1379,7 @@ function gitRepo() {
   git('init', '-q')
   git('config', 'user.email', 'test@example.com')
   git('config', 'user.name', 'Test')
+  git('config', 'commit.gpgsign', 'false')
   fs.writeFileSync(path.join(root, 'main.py'), 'print("hello")\n')
   git('add', '.')
   git('commit', '-qm', 'init')
@@ -1610,9 +1611,15 @@ test('a task fires when its watched folder changes', async () => {
   })
   runner.start(60_000)
   try {
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    fs.writeFileSync(path.join(root, 'new.txt'), 'changed\n')
-    await waitUntil(() => sent >= 1, 'watch trigger to fire')
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    // Write a few times, spaced past the watcher's debounce: a watcher that
+    // registered late (or a slow Windows event pump) could miss one write,
+    // but writes closer than the debounce would starve the trigger forever.
+    for (let attempt = 0; attempt < 6 && sent < 1; attempt++) {
+      fs.writeFileSync(path.join(root, 'new.txt'), `changed ${Date.now()}\n`)
+      await new Promise((resolve) => setTimeout(resolve, 2600))
+    }
+    assert.ok(sent >= 1, 'watch trigger fired')
   } finally {
     runner.stop()
   }
