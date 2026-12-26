@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, Notification, powerSaveBlocker, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerSaveBlocker, safeStorage, shell, Tray } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import electronUpdater from 'electron-updater'
@@ -43,7 +43,7 @@ function start(): void {
     keepAwake(chat.busy || phone.connected)
   }
 
-  const chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver(), new ElectronScreenDriver(), new ElectronDesktopDriver())
+  chat = new ChatService(store, new CredentialStore(dataDir, safeStorage), emit, systemFetch, new ElectronBrowserDriver(), new ElectronScreenDriver(), new ElectronDesktopDriver())
   const push = new PushService(dataDir)
   // Scheduled tasks: each due one starts a chat by itself; replies ping the user as usual.
   const tasks = new TaskRunner({
@@ -129,6 +129,9 @@ function start(): void {
     if (!mainWindow) void createWindow()
   })
   app.on('before-quit', () => {
+    quitting = true
+    tray?.destroy()
+    tray = null
     tasks.stop()
     chat.shutdown()
   })
@@ -184,6 +187,42 @@ async function savePdf(name: string, html: string): Promise<boolean> {
   }
 }
 
+let chat!: ChatService
+let tray: Tray | null = null
+let quitting = false
+
+/** Shows the main window again, recreating it if it was destroyed. */
+function showWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    void createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+/** The tray icon that keeps Hermes (and its daemon agents) alive in the background. */
+function ensureTray(): void {
+  if (tray) return
+  // Packaged builds ship the icon as an extra resource; dev reads it from the repo.
+  const candidates = [
+    path.join(process.resourcesPath, 'icon.ico'),
+    path.join(__dirname, '..', '..', 'resources', 'icon.ico'),
+  ]
+  const image = nativeImage.createFromPath(candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[0])
+  tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image)
+  tray.setToolTip('Hermes')
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Open Hermes', click: () => showWindow() },
+      { type: 'separator' },
+      { label: 'Quit Hermes', click: () => { quitting = true; app.quit() } },
+    ]),
+  )
+  tray.on('click', () => showWindow())
+}
+
 async function createWindow(): Promise<void> {  const window = new BrowserWindow({
     width: 1240,
     height: 840,
@@ -201,6 +240,16 @@ async function createWindow(): Promise<void> {  const window = new BrowserWindow
     },
   })
   mainWindow = window
+  if (chat.settings().backgroundMode) ensureTray()
+  window.on('close', (event) => {
+    // Background mode: closing the window hides to the tray instead of quitting,
+    // so scheduled tasks, phone access and daemon agents keep running.
+    if (!quitting && chat.settings().backgroundMode) {
+      event.preventDefault()
+      window.hide()
+      ensureTray()
+    }
+  })
   window.on('closed', () => {
     mainWindow = null
   })

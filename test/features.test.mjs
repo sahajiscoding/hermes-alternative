@@ -1170,3 +1170,161 @@ test('testMcpServer starts a server once and lists its tools', async (t) => {
   const tools = await chat.testMcpServer({ id: 'mini-1', name: 'mini', command: process.execPath, args: [fixture], enabled: true })
   assert.deepEqual(tools, ['ping'])
 })
+
+// --- Daemon agent & orchestrator --------------------------------------------
+
+/** Polls until `check` returns true, or the deadline passes. */
+function waitUntil(check, label) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + 6000
+    const tick = () => {
+      let ok = false
+      try {
+        ok = check()
+      } catch {
+        ok = false
+      }
+      if (ok) return resolve()
+      if (Date.now() > deadline) return reject(new Error(`Timed out waiting for ${label}`))
+      setTimeout(tick, 10)
+    }
+    tick()
+  })
+}
+
+test('a daemon agent keeps working round by round until it says done, and the marker is stripped', async (t) => {
+  const { chat, store, provider } = await chatSetup(t)
+  await connect(chat)
+  provider.scripts = [
+    { chunks: ['First reply, still working.'] },
+    { chunks: ['Round one done, more to go.'] },
+    { chunks: ['Everything is finished.\nHERMES_DAEMON_DONE'] },
+  ]
+
+  const id = await chat.send({ text: 'Start on the goal', model: OPENAI, mode: 'standard' })
+  await chat.setDaemon(id, 'Finish the thing')
+  await waitUntil(() => store.get(id)?.daemon?.active === false, 'daemon to finish')
+
+  const conversation = store.get(id)
+  assert.equal(conversation.daemon.goal, 'Finish the thing')
+  assert.equal(conversation.daemon.rounds, 2)
+  const goads = conversation.messages.filter((m) => m.role === 'user' && m.content.includes('[Daemon round'))
+  assert.equal(goads.length, 2)
+  assert.match(goads[0].content, /Goal: Finish the thing/)
+  const last = conversation.messages.at(-1)
+  assert.equal(last.role, 'assistant')
+  assert.equal(last.content.includes('HERMES_DAEMON_DONE'), false)
+  assert.match(last.content, /Everything is finished/)
+})
+
+test('stopping a daemon lets the current reply finish and starts no new round', async (t) => {
+  const { chat, store, provider } = await chatSetup(t)
+  await connect(chat)
+  provider.script = { chunks: ['Still going.'] }
+
+  const id = await chat.send({ text: 'Start on the goal', model: OPENAI, mode: 'standard' })
+  await chat.setDaemon(id, 'Never-ending goal')
+  await waitUntil(() => (store.get(id)?.daemon?.rounds ?? 0) >= 1, 'first daemon round')
+  await chat.setDaemon(id, null)
+  await waitUntil(() => store.get(id)?.busy === false, 'reply to settle')
+  // Give a wrongly-started extra round a chance to appear, then check none did.
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const conversation = store.get(id)
+  assert.equal(conversation.daemon.active, false)
+  const goads = conversation.messages.filter((m) => m.role === 'user' && m.content.includes('[Daemon round'))
+  const roundsAtStop = conversation.daemon.rounds
+  assert.ok(goads.length <= roundsAtStop)
+  assert.equal(conversation.busy, false)
+})
+
+test('orchestrate fans a goal out to parallel read-only workers and synthesizes their reports', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const root = project()
+  const readMain = { toolCalls: [{ name: 'read_file', arguments: JSON.stringify({ path: 'main.py' }) }] }
+  provider.scripts = [
+    {
+      toolCalls: [
+        {
+          name: 'orchestrate',
+          arguments: JSON.stringify({
+            goal: 'Summarize what this project does',
+            tasks: ['What does main.py do?', 'What does main.py contain?'],
+          }),
+        },
+      ],
+    },
+    readMain,
+    readMain,
+    { chunks: ['main.py prints hello.'] },
+    { chunks: ['main.py contains a print of hello.'] },
+    { chunks: ['The project prints hello from main.py.'] },
+    { chunks: ['Here is the summary.'] },
+  ]
+
+  const id = await chat.send({ text: 'Summarize this project', model: OPENAI, mode: 'standard', workspace: root })
+  const step = await stepAt(store, id, 'waiting', 'orchestrate')
+  await chat.approveStep(id, step.id, true)
+  const conversation = await finished(id)
+
+  const orchStep = conversation.messages.at(-1).steps.find((entry) => entry.name === 'orchestrate')
+  assert.equal(orchStep.status, 'done')
+  assert.match(orchStep.result, /Orchestration complete: 2 of 2/)
+  assert.match(orchStep.result, /prints hello/)
+  assert.equal(conversation.messages.at(-1).content, 'Here is the summary.')
+
+  // Workers explored read-only and could not themselves orchestrate or write.
+  const worker = provider.requests.find((request) =>
+    (request.body?.messages ?? []).some(
+      (m) => typeof m.content === 'string' && m.content.includes('Your subtask:'),
+    ),
+  )
+  assert.ok(worker, 'a worker request was made')
+  const names = toolNames(worker)
+  assert.ok(names.includes('read_file'))
+  assert.equal(names.includes('orchestrate'), false)
+  assert.equal(names.includes('write_file'), false)
+  // Explicit tasks skip the planner entirely.
+  assert.equal(
+    provider.requests.some((request) =>
+      (request.body?.messages ?? []).some(
+        (m) => typeof m.content === 'string' && m.content.includes('plan research work'),
+      ),
+    ),
+    false,
+  )
+})
+
+test('orchestrate without tasks plans the subtasks itself and can run them one by one', async (t) => {
+  const { chat, store, provider, finished } = await chatSetup(t)
+  await connect(chat)
+  const root = project()
+  provider.scripts = [
+    {
+      toolCalls: [
+        {
+          name: 'orchestrate',
+          arguments: JSON.stringify({ goal: 'Explain main.py', parallel: false }),
+        },
+      ],
+    },
+    { chunks: ['1. Read main.py and say what it prints\n2. List the files in the folder'] },
+    { toolCalls: [{ name: 'read_file', arguments: JSON.stringify({ path: 'main.py' }) }] },
+    { chunks: ['It prints hello.'] },
+    { toolCalls: [{ name: 'list_files', arguments: JSON.stringify({}) }] },
+    { chunks: ['Files: main.py and src/util.py.'] },
+    { chunks: ['main.py prints hello; the folder holds main.py and src/.'] },
+    { chunks: ['All explained.'] },
+  ]
+
+  const id = await chat.send({ text: 'Explain this folder', model: OPENAI, mode: 'standard', workspace: root })
+  const step = await stepAt(store, id, 'waiting', 'orchestrate')
+  await chat.approveStep(id, step.id, true)
+  const conversation = await finished(id)
+
+  const orchStep = conversation.messages.at(-1).steps.find((entry) => entry.name === 'orchestrate')
+  assert.equal(orchStep.status, 'done')
+  assert.match(orchStep.result, /Orchestration complete: 2 of 2/)
+  assert.match(orchStep.result, /prints hello/)
+  assert.equal(conversation.messages.at(-1).content, 'All explained.')
+})

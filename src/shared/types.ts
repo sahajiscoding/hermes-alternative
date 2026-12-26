@@ -166,10 +166,20 @@ export interface SkillInfo {
   path: string
 }
 
+/** A background daemon agent working this conversation toward a goal, round by round. */
+export interface DaemonState {
+  goal: string
+  /** Continuation rounds started so far. */
+  rounds: number
+  maxRounds: number
+  active: boolean
+}
+
 export interface ConversationSummary {
   id: string
   title: string
   pinned: boolean
+  daemon?: DaemonState
   /** User labels for finding chats again ("work", "trips"). */
   tags?: string[]
   createdAt: number
@@ -231,6 +241,8 @@ export interface Settings {
   taskRuns?: TaskRun[]
   /** Let Hermes pick the cheapest connected model for compaction, helpers and scheduled tasks. */
   autoRoute?: boolean
+  /** Closing the window hides Hermes to the tray; tasks, phone access and daemon agents keep running. */
+  backgroundMode?: boolean
   /** Tool servers (MCP) the user configured. Their tools join folder chats by name. */
   mcpServers?: McpServerConfig[]
   /** Which web search service `web_search` uses, when a key has been saved for it. */
@@ -330,6 +342,8 @@ export interface ChatApi {
   setPlan(conversationId: string, plan: boolean): Promise<void>
   /** Copies a chat up to and including one message, and opens the copy. Resolves with its id. */
   forkConversation(conversationId: string, messageId: string): Promise<string>
+  /** Starts (or stops, with null) the background daemon agent on a chat. */
+  setDaemon(conversationId: string, goal: string | null): Promise<void>
   setConversationTags(conversationId: string, tags: string[]): Promise<void>
 }
 
@@ -399,6 +413,7 @@ export const CHAT_METHODS = [
   'setPlan',
   'forkConversation',
   'setConversationTags',
+  'setDaemon',
 ] as const satisfies readonly (keyof ChatApi)[]
 
 export const DESKTOP_METHODS = [

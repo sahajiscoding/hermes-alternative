@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AppWindow, ArrowUpDown, AudioLines, Bot, Brain, Camera, Check, ChevronRight, Clock, Command, Crosshair, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Move, Pencil, Search, Sparkles, SquareMousePointer, Terminal, Undo2, X } from 'lucide-react'
+import { AppWindow, ArrowUpDown, AudioLines, Bot, Brain, Camera, Check, ChevronRight, Clock, Command, Crosshair, Earth, Eye, FileText, Files, FolderOpen, Globe, ImagePlus, Keyboard, ListTodo, MousePointerClick, Move, Network, Pencil, Search, Sparkles, SquareMousePointer, Terminal, Undo2, X } from 'lucide-react'
 import type { ToolStep } from '../../shared/types'
 import { lineDiff, onlyChanges } from '../lib/diff'
 import { cn } from '../lib/utils'
@@ -61,6 +61,7 @@ const ICONS: Record<string, typeof FileText> = {
   save_memory: Brain,
   create_skill: Sparkles,
   delegate: Bot,
+  orchestrate: Network,
   web_fetch: Globe,
   browser_open: Globe,
   browser_snapshot: Eye,
@@ -100,6 +101,7 @@ const VERBS: Record<string, string> = {
   save_memory: 'Saved a lesson to',
   create_skill: 'Created a skill',
   delegate: 'Asked a helper to',
+  orchestrate: 'Orchestrated',
   web_fetch: 'Fetched',
   browser_open: 'Opened',
   browser_snapshot: 'Looked at',
@@ -175,6 +177,8 @@ function Step({
             ? `Created the skill “${String(step.input.name ?? '')}”`
             : step.name === 'delegate'
               ? `Helper: “${String(step.input.task ?? '')}”`
+            : step.name === 'orchestrate'
+              ? `Orchestrating: “${String(step.input.goal ?? '')}”`
               : step.name === 'browser_open' || step.name === 'web_fetch'
                 ? `${VERBS[step.name]} ${hostOf(String(step.input.url ?? ''))}`
                 : step.name === 'browser_click' || step.name === 'browser_type'
@@ -243,6 +247,7 @@ function Step({
               ? 'Didn’t run: '
               : step.name.startsWith('browser_') ||
                   step.name === 'delegate' ||
+                  step.name === 'orchestrate' ||
                   step.name === 'web_fetch' ||
                   step.name === 'web_search' ||
                   step.name === 'app_screenshot' ||
@@ -324,6 +329,7 @@ const PERMISSION_NAMES = new Set([
   'run_command',
   'web_fetch',
   'delegate',
+  'orchestrate',
   'browser_open',
   'browser_click',
   'browser_type',
@@ -351,6 +357,7 @@ const PERMISSION_NAMES = new Set([
 function approvalWords(step: ToolStep): { question: string; yes: string; no: string } {
   if (step.name === 'run_command') return { question: 'Run this on your PC?', yes: 'Run it', no: 'Don’t run it' }
   if (step.name === 'delegate') return { question: 'Send a helper to look into this?', yes: 'Send the helper', no: 'Don’t send it' }
+  if (step.name === 'orchestrate') return { question: 'Fan this goal out to parallel helper workers?', yes: 'Orchestrate it', no: 'Don’t orchestrate' }
   if (step.name.startsWith('browser_'))
     return { question: 'Let Hermes do this in its browser window?', yes: 'Allow it', no: 'Don’t allow it' }
   if (step.name === 'web_fetch') return { question: 'Fetch this page?', yes: 'Fetch it', no: 'Don’t fetch it' }

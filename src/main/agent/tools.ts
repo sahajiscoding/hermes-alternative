@@ -448,6 +448,24 @@ export const TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: 'orchestrate',
+    description:
+      'Fan a goal out to parallel helper workers, then synthesize their findings into one answer. Give “goal”, and optionally your own “tasks” (up to 6) — otherwise Hermes plans the subtasks itself. Workers explore read-only in parallel (3 at a time); you approve the whole run once. Best for broad questions — “audit this folder”, “compare these approaches”, “review every module” — not for one precise lookup (use delegate).',
+    parameters: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: 'The overall goal the subtasks serve.' },
+        tasks: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Your subtasks, up to 6. Leave out to have Hermes plan them.',
+        },
+        parallel: { type: 'boolean', description: 'Run workers side by side (default). False runs them one by one.' },
+      },
+      required: ['goal'],
+    },
+  },
+  {
     name: 'browser_close',
     description: 'Close the Hermes browser window. The user approves first.',
     parameters: { type: 'object', properties: {} },
@@ -456,7 +474,15 @@ export const TOOLS: ToolDefinition[] = [
 
 /** The tools that change a file on disk. Shown as a difference and undoable. */
 /** The tools plan mode allows: look, read, search, and keep the plan. Nothing touches disk. */
-export const READ_ONLY_TOOLS = new Set(['list_files', 'glob_files', 'read_file', 'search_files', 'update_todos'])
+export const READ_ONLY_TOOLS = new Set([
+  'list_files',
+  'glob_files',
+  'read_file',
+  'search_files',
+  'update_todos',
+  // Workers only explore read-only, so planning a fan-out is safe in plan mode too.
+  'orchestrate',
+])
 
 export const CHANGES_FILES = new Set(['write_file', 'edit_file', 'save_memory', 'create_skill'])
 
@@ -470,6 +496,7 @@ export const PERMISSION_TOOLS = new Set([
   'run_command',
   'web_fetch',
   'delegate',
+  'orchestrate',
   'browser_open',
   'browser_click',
   'browser_type',

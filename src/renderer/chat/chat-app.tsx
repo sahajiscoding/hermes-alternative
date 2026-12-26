@@ -146,6 +146,31 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
     else setPickedPlan(!plan)
   }, [client, openId, plan, run])
 
+  // Daemon agent: works this chat toward a goal in the background, round by round.
+  const daemon = conversation?.daemon
+  const daemonOn = Boolean(daemon?.active)
+  const [daemonPrompt, setDaemonPrompt] = useState(false)
+  const [daemonGoal, setDaemonGoal] = useState('')
+  const toggleDaemon = useCallback(() => {
+    if (!openId) {
+      onError(new Error('Open a chat first — the daemon works on a chat.'))
+      return
+    }
+    if (daemonOn) {
+      void run(client.setDaemon(openId, null))
+      setDaemonPrompt(false)
+    } else {
+      setDaemonPrompt(true)
+    }
+  }, [client, daemonOn, onError, openId, run])
+  const startDaemon = useCallback(() => {
+    const goal = daemonGoal.trim()
+    if (!openId || !goal) return
+    void run(client.setDaemon(openId, goal))
+    setDaemonPrompt(false)
+    setDaemonGoal('')
+  }, [client, daemonGoal, openId, run])
+
   const requireModel = useCallback((): ModelRef => {
     if (!model) throw new Error('Choose a model first.')
     return model
@@ -449,6 +474,19 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
         : 'Plan mode: read-only — explore and propose, change nothing',
       run: onPlanToggle,
     },
+    ...(openId
+      ? [
+          {
+            id: 'daemon',
+            name: 'daemon',
+            icon: 'daemon' as const,
+            description: daemonOn
+              ? `Stop the daemon agent (round ${daemon?.rounds ?? 0} of ${daemon?.maxRounds ?? 20})`
+              : 'Daemon agent: Hermes keeps working toward a goal in the background',
+            run: toggleDaemon,
+          },
+        ]
+      : []),
     ...(openId && onCompact
       ? [
           {
@@ -529,6 +567,56 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
   const loadSkills =
     desktop && folder ? () => desktop.listWorkspaceSkills(folder) : undefined
 
+  const daemonBanner = daemonPrompt ? (
+    <div className="mb-2 rounded-xl border border-amber-500/40 bg-amber-500/5 p-3">
+      <p className="text-sm font-medium">Daemon agent</p>
+      <p className="mt-0.5 text-xs text-muted">
+        Hermes will keep working toward this goal on its own, round by round (you can stop it any time). Approvals
+        still apply unless auto-approve is on.
+      </p>
+      <div className="mt-2 flex gap-2">
+        <input
+          value={daemonGoal}
+          onChange={(event) => setDaemonGoal(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') startDaemon()
+          }}
+          placeholder="Goal — e.g. Fix every failing test in this folder"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-raised px-3 py-2 text-sm outline-none focus:border-amber-500/60"
+        />
+        <button
+          type="button"
+          onClick={startDaemon}
+          disabled={!daemonGoal.trim()}
+          className="shrink-0 rounded-lg bg-amber-500 px-3 py-2 text-sm font-medium text-black disabled:opacity-40"
+        >
+          Start daemon
+        </button>
+        <button
+          type="button"
+          onClick={() => setDaemonPrompt(false)}
+          className="shrink-0 rounded-lg border border-line px-3 py-2 text-sm text-muted hover:text-ink"
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  ) : daemonOn && daemon ? (
+    <div className="mb-2 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm">
+      <span className="size-2 shrink-0 animate-pulse rounded-full bg-amber-500" />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-medium">Daemon</span> — round {daemon.rounds} of {daemon.maxRounds}: {daemon.goal}
+      </span>
+      <button
+        type="button"
+        onClick={() => openId && void run(client.setDaemon(openId, null))}
+        className="shrink-0 rounded-lg border border-amber-500/50 px-2.5 py-1 text-xs font-medium text-amber-500 hover:bg-amber-500/10"
+      >
+        Stop
+      </button>
+    </div>
+  ) : null
+
   const draftKey = openId ?? 'new'
   const voiceSupported = 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window
   const composer = (
@@ -553,6 +641,8 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
       onStop={() => void run(client.stop(openId!))}
       plan={plan}
       onPlanToggle={onPlanToggle}
+      daemonOn={daemonOn}
+      onDaemonToggle={openId ? toggleDaemon : undefined}
       mentionApi={mentionApi}
       commands={commands}
       loadSkills={loadSkills}
@@ -691,7 +781,12 @@ export default function ChatApp({ client, online = true, phoneFooter }: Props) {
                 {problem}
               </Problem>
             )}
-            {openId && composer}
+            {openId && (
+              <>
+                {daemonBanner}
+                {composer}
+              </>
+            )}
           </div>
         </main>
       </div>

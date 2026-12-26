@@ -19,6 +19,7 @@ import type {
   SendInput,
   ToolStep,
   SkillInfo,
+  Settings,
 } from '../../shared/types.js'
 import { openWorkspace, type Workspace } from '../agent/workspace.js'
 import { CHANGES_FILES, PERMISSION_TOOLS, READ_ONLY_TOOLS, TOOLS, runTool, targetPath } from '../agent/tools.js'
@@ -45,6 +46,8 @@ import type { ChatStore } from './store.js'
 
 /** How often streamed text is passed on. Models send far more chunks than a screen can show. */
 const FLUSH_MS = 40
+/** How a daemon round's model says the goal is finished. Stripped from the shown reply. */
+const DAEMON_DONE = 'HERMES_DAEMON_DONE'
 /** How many times a model may use its tools before it has to answer. */
 const MAX_ROUNDS = 12
 /** Roughly 30k tokens of uncovered history triggers an automatic compaction. */
@@ -200,6 +203,11 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
 
   // --- Conversations -------------------------------------------------------
 
+  /** Current settings, for window-lifecycle decisions in the main process. */
+  settings(): Settings {
+    return this.store.settings
+  }
+
   async getConversation(id: string): Promise<Conversation | null> {
     return this.store.get(id) ?? null
   }
@@ -290,6 +298,51 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
    * A copy of a chat up to and including one message, so the original can
    * carry on (or be edited) without taking the copy's future down with it.
    */
+  /**
+   * Starts or stops the background daemon agent on a chat. A daemon works
+   * the goal round by round after each reply (see the reply completion
+   * path); approvals still apply, so fully hands-off runs pair with
+   * auto-approve. Stopping is graceful: the current reply finishes, then
+   * no new round starts.
+   */
+  async setDaemon(id: string, goal: string | null, surface: Surface = 'desktop'): Promise<void> {
+    const conversation = this.store.get(id)
+    if (!conversation) throw new ChatError('That chat could not be found.')
+    if (!goal) {
+      if (conversation.daemon?.active) {
+        conversation.daemon = { ...conversation.daemon, active: false }
+        this.changed(conversation)
+      }
+      return
+    }
+    const trimmed = goal.trim()
+    if (!trimmed) throw new ChatError('Daemon mode needs a goal — write what Hermes should keep working on.')
+    conversation.daemon = { goal: trimmed, rounds: 0, maxRounds: 20, active: true }
+    this.changed(conversation)
+    // Idle chats start now; busy ones are picked up when the reply lands.
+    if (!conversation.busy) {
+      const model =
+        [...conversation.messages].reverse().find((entry) => entry.model)?.model ?? this.store.settings.model
+      if (model) this.daemonContinue(conversation, model, surface)
+    }
+  }
+
+  /** Appends the next daemon round's goad and starts its reply. False when out of rounds. */
+  private daemonContinue(conversation: Conversation, model: ModelRef, surface: Surface): boolean {
+    const daemon = conversation.daemon
+    if (!daemon?.active || daemon.rounds >= daemon.maxRounds) return false
+    daemon.rounds++
+    conversation.messages.push(
+      message(
+        'user',
+        `[Daemon round ${daemon.rounds} of ${daemon.maxRounds}] Goal: ${daemon.goal}\n\nKeep working toward this goal on your own, using your tools. Keep the todo list current. When the goal is completely finished, say so plainly and end your reply with the line ${DAEMON_DONE}. If you are blocked and need the user, say exactly what you need and also end with ${DAEMON_DONE}.`,
+      ),
+    )
+    this.changed(conversation)
+    this.reply(conversation, model, surface)
+    return true
+  }
+
   async forkConversation(conversationId: string, messageId: string): Promise<string> {
     const source = this.idle(conversationId)
     const index = source.messages.findIndex((entry) => entry.id === messageId)
@@ -842,8 +895,23 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         this.running.delete(conversation.id)
         conversation.busy = false
         conversation.updatedAt = Date.now()
+        // A daemon agent says when it is done; the marker is machinery, not prose.
+        const daemon = conversation.daemon
+        const daemonDone = Boolean(daemon?.active && answer.content.includes(DAEMON_DONE))
+        if (daemonDone) {
+          answer.content = answer.content.replace(new RegExp(`\\n?${DAEMON_DONE}\\s*$`), '').trimEnd()
+        }
         if (this.store.get(conversation.id)) this.changed(conversation)
         else this.emit({ type: 'conversations', conversations: this.store.summaries() })
+        // Daemon: keep working toward the goal, round by round, until the
+        // model says done, the user stops it, or the rounds run out.
+        if (daemon?.active && !daemonDone && !answer.error && !controller.signal.aborted) {
+          if (this.daemonContinue(conversation, model, surface)) return
+        }
+        if (daemon?.active) {
+          conversation.daemon = { ...daemon, active: false }
+          this.changed(conversation)
+        }
         if (!answer.error && !controller.signal.aborted) this.onNeedsYou?.('finished', conversation)
       })
   }
@@ -889,6 +957,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
             ? 'The user did not allow this command. Do not run it; ask what they would prefer instead.'
             : call.name === 'delegate'
               ? 'The user did not allow a helper to be sent. Do the looking yourself, or ask what they would prefer.'
+            : call.name === 'orchestrate'
+              ? 'The user did not allow the orchestrated run. Do the work yourself in steps, or ask what they would prefer.'
               : call.name.startsWith('browser_')
                 ? 'The user did not allow this browser action. Ask what they would prefer, or carry on without the browser.'
                 : call.name === 'web_fetch'
@@ -922,6 +992,43 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
         })
         step.status = 'done'
         step.result = summary
+        this.announce(conversation)
+        return
+      }
+      if (call.name === 'orchestrate') {
+        step.status = 'running'
+        this.announce(conversation)
+        const goal = String(call.input.goal ?? '').trim()
+        if (!goal) throw new ChatError('orchestrate needs a “goal” describing what the workers should achieve together.')
+        const model = answer.model ?? this.store.settings.model
+        if (!model) throw new ChatError('Choose a model first — the workers need one.')
+        const given = Array.isArray(call.input.tasks)
+          ? call.input.tasks.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).map((t) => t.trim()).slice(0, 6)
+          : []
+        const plan = given.length
+          ? given
+          : await this.planSubtasks(workspace, model, goal, signal)
+        if (!plan.length) throw new ChatError('The planner could not break that goal into subtasks.')
+        const parallel = call.input.parallel !== false
+        const lines: string[] = [
+          `Orchestrating “${goal}” — ${plan.length} worker${plan.length === 1 ? '' : 's'}${parallel ? ' in parallel' : ' one by one'}.`,
+          ...plan.map((t, i) => `  ${i + 1}. ${t}`),
+        ]
+        step.result = lines.join('\n')
+        const findings = await this.runWorkers(workspace, model, plan, goal, parallel, signal, (line) => {
+          lines.push(line)
+          if (lines.length > 12) lines.splice(1, lines.length - 12)
+          step.result = lines.join('\n')
+          this.announce(conversation)
+        })
+        const ok = findings.filter((f) => !f.startsWith('Worker failed'))
+        const failed = findings.length - ok.length
+        step.status = 'done'
+        step.result =
+          `Orchestration complete: ${ok.length} of ${findings.length} workers reported back` +
+          (failed ? ` (${failed} failed)` : '') +
+          '. Synthesis:\n\n' +
+          (await this.synthesize(workspace, model, goal, plan, findings, signal))
         this.announce(conversation)
         return
       }
@@ -1233,7 +1340,8 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
       .filter(Boolean)
       .join('\n\n')
     let tools: typeof TOOLS | undefined = TOOLS.filter(
-      (tool) => READ_ONLY_TOOLS.has(tool.name) && tool.name !== 'update_todos',
+      (tool) =>
+        READ_ONLY_TOOLS.has(tool.name) && tool.name !== 'update_todos' && tool.name !== 'orchestrate',
     )
     const messages: WireMessage[] = [{ role: 'user', content: task }]
     let answer = ''
@@ -1279,6 +1387,134 @@ export class ChatService implements Omit<ChatApi, 'getState' | 'searchConversati
     }
     const report = answer.trim()
     return report ? report.slice(0, SUBAGENT_REPORT_CHARS) : '(the helper came back with nothing)'
+  }
+
+  /** Asks the model to break a goal into a short numbered list of subtasks. */
+  private async planSubtasks(
+    workspace: Workspace,
+    model: ModelRef,
+    goal: string,
+    signal: AbortSignal,
+  ): Promise<string[]> {
+    model = this.routedModel(model)
+    const provider = providerById(model.provider)
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
+    const context = agentContextOf(workspace, false, { plan: true } as unknown as Conversation)
+    const system = [
+      `You plan research work inside the folder “${workspace.name}” in Hermes.`,
+      'Break the goal into 2 to 6 independent, self-contained subtasks that parallel helper workers can explore at the same time. Each subtask must stand alone: name the files, areas or questions it covers, and assume the worker knows nothing else. Reply with ONLY a numbered list, one subtask per line, no introduction and no closing remarks.',
+      context.files && `Project context:\n${context.files}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+    let text = ''
+    const stream = streamReply(
+      provider,
+      credentials,
+      { model: model.id, system, messages: [{ role: 'user', content: goal }], signal },
+      this.fetcher,
+    )
+    for await (const chunk of stream) {
+      if (signal.aborted) throw new Error('stopped')
+      if (chunk.kind === 'text') text += chunk.text
+    }
+    return text
+      .split(/\n+/)
+      .map((line) => line.replace(/^\s*(?:\d+[.)]|[-*•])\s*/, '').trim())
+      .filter((line) => line.length > 3)
+      .slice(0, 6)
+  }
+
+  /**
+   * Runs the subtasks through read-only workers — three at a time when
+   * parallel, one by one otherwise. A worker that fails reports the failure
+   * instead of sinking the whole run.
+   */
+  private async runWorkers(
+    workspace: Workspace,
+    model: ModelRef,
+    tasks: string[],
+    goal: string,
+    parallel: boolean,
+    signal: AbortSignal,
+    progress: (line: string) => void,
+  ): Promise<string[]> {
+    const findings: string[] = new Array(tasks.length).fill('')
+    const runOne = async (index: number): Promise<void> => {
+      const task = tasks[index]
+      progress(`Worker ${index + 1} started: ${task}`)
+      try {
+        const report = await this.runSubagent(
+          workspace,
+          model,
+          `You are one of ${tasks.length} parallel workers serving this overall goal: ${goal}\n\nYour subtask: ${task}`,
+          signal,
+          (line) => progress(`Worker ${index + 1} ${line}`),
+        )
+        findings[index] = report
+        progress(`Worker ${index + 1} reported back`)
+      } catch (error) {
+        if (signal.aborted) throw error
+        findings[index] = `Worker failed: ${messageOf(error)}`
+        progress(`Worker ${index + 1} failed: ${messageOf(error)}`)
+      }
+    }
+    if (!parallel) {
+      for (let i = 0; i < tasks.length; i++) {
+        if (signal.aborted) throw new Error('stopped')
+        await runOne(i)
+      }
+    } else {
+      const WIDTH = 3
+      for (let start = 0; start < tasks.length; start += WIDTH) {
+        if (signal.aborted) throw new Error('stopped')
+        await Promise.all(tasks.slice(start, start + WIDTH).map((_, i) => runOne(start + i)))
+      }
+    }
+    return findings
+  }
+
+  /** Merges the workers' reports into one synthesized answer for the goal. */
+  private async synthesize(
+    workspace: Workspace,
+    model: ModelRef,
+    goal: string,
+    tasks: string[],
+    findings: string[],
+    signal: AbortSignal,
+  ): Promise<string> {
+    model = this.routedModel(model)
+    const provider = providerById(model.provider)
+    const credentials = this.credentials.get(model.provider)
+    if (!credentials) throw new ChatError(`Connect ${provider.name} in Settings to use this model.`)
+    const context = agentContextOf(workspace, false, { plan: true } as unknown as Conversation)
+    const system = [
+      'You are the orchestrator in Hermes. Several read-only helper workers explored parts of a goal in parallel and reported back. Synthesize ONE clear answer to the goal from their reports: merge duplicates, keep the concrete facts, file paths and values, note anything a worker could not answer, and do not invent findings that no worker reported.',
+      context.files && `Project context:\n${context.files}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+    const report = tasks
+      .map((task, i) => `## Worker ${i + 1} — ${task}\n${findings[i] ?? '(no report)'}`)
+      .join('\n\n')
+    let text = ''
+    const stream = streamReply(
+      provider,
+      credentials,
+      {
+        model: model.id,
+        system,
+        messages: [{ role: 'user', content: `Goal: ${goal}\n\n${report}` }],
+        signal,
+      },
+      this.fetcher,
+    )
+    for await (const chunk of stream) {
+      if (signal.aborted) throw new Error('stopped')
+      if (chunk.kind === 'text') text += chunk.text
+    }
+    return text.trim() || findings.join('\n\n')
   }
 
   /**
