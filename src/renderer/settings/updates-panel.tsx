@@ -47,6 +47,20 @@ export function UpdatesPanel({ desktop, update, automatic }: { desktop: DesktopA
           stay where they are.
         </p>
       )}
+      {phase === 'available' && update.canInstall && update.error && (
+        <p className="py-4 text-sm leading-relaxed text-muted">
+          Still stuck?{' '}
+          <a
+            href={update.releaseUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-blue underline underline-offset-4 hover:brightness-110"
+          >
+            Download Hermes {version} from the release page
+          </a>{' '}
+          instead — quit Hermes, run the new file, and your chats and keys stay put.
+        </p>
+      )}
       <Row title="Check automatically" detail="When Hermes starts, and every four hours while it’s open.">
         <Toggle
           label="Check automatically"
