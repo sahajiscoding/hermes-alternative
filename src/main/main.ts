@@ -491,6 +491,10 @@ function createInstaller(): Installer | null {
   const { autoUpdater } = electronUpdater
   autoUpdater.autoDownload = false
   autoUpdater.autoInstallOnAppQuit = true
+  // Differential updates fetch the changed blocks as many small range requests
+  // against GitHub's signed CDN URLs; one dropped range sinks the whole download.
+  // A single full-file GET is slower but works everywhere GitHub itself works.
+  autoUpdater.disableDifferentialDownload = true
   // Without a listener, a failed check would surface as an uncaught exception.
   autoUpdater.on('error', (error) => console.error('[updater]', error.message))
   return {

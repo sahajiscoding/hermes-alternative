@@ -76,15 +76,29 @@ export class Updater {
   async download(): Promise<void> {
     if (this.state.phase !== 'available' || !this.state.canInstall || !this.installer) return
     this.set({ phase: 'downloading', percent: 0, error: undefined })
+    const report = (percent: number) => {
+      const rounded = Math.floor(percent)
+      if (this.state.phase === 'downloading' && rounded !== this.state.percent) this.set({ percent: rounded })
+    }
     try {
-      await this.installer.download((percent) => {
-        const rounded = Math.floor(percent)
-        if (this.state.phase === 'downloading' && rounded !== this.state.percent) this.set({ percent: rounded })
-      })
+      try {
+        await this.installer.download(report)
+      } catch {
+        // Most drops are transient; restarting once beats failing outright.
+        this.set({ percent: 0 })
+        await this.installer.download(report)
+      }
       this.set({ phase: 'ready', percent: undefined })
     } catch (error) {
       console.error('[updater] Download failed:', error)
-      this.set({ phase: 'available', percent: undefined, error: 'The download didn’t finish. Try again.' })
+      const detail = (error as Error)?.message?.split('\n')[0]?.trim().slice(0, 160)
+      this.set({
+        phase: 'available',
+        percent: undefined,
+        error: detail
+          ? `The download didn’t finish (${detail}). Try again, or download it manually from the release page.`
+          : 'The download didn’t finish. Try again, or download it manually from the release page.',
+      })
     }
   }
 

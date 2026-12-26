@@ -56,8 +56,7 @@ test('falls back to the download page', async (t) => {
   }
 })
 
-test('a failed download can be retried', async (t) => {
-  t.mock.method(console, 'error', () => {})
+test('a flaky download is retried once, automatically', async () => {
   let attempts = 0
   const { updater } = setup(release('v1.2.0'), {
     check: async () => '1.2.0',
@@ -67,8 +66,27 @@ test('a failed download can be retried', async (t) => {
   })
   await updater.check()
   await updater.download()
+  assert.equal(attempts, 2)
+  assert.equal(updater.state.phase, 'ready')
+})
+
+test('a download that fails twice says why, and can still be retried by hand', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  let attempts = 0
+  let broken = true
+  const { updater } = setup(release('v1.2.0'), {
+    check: async () => '1.2.0',
+    download: async () => {
+      attempts++
+      if (broken) throw new Error('net::ERR_INTERNET_DISCONNECTED')
+    },
+  })
+  await updater.check()
+  await updater.download()
+  assert.equal(attempts, 2)
   assert.equal(updater.state.phase, 'available')
-  assert.match(updater.state.error, /didn’t finish/)
+  assert.match(updater.state.error, /didn’t finish \(net::ERR_INTERNET_DISCONNECTED\)/)
+  broken = false
   await updater.download()
   assert.equal(updater.state.phase, 'ready')
 })
