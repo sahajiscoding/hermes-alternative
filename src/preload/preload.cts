@@ -54,6 +54,7 @@ const methods = [
   'setPlan',
   'forkConversation',
   'setConversationTags',
+  'setDaemon',
 ]
 
 contextBridge.exposeInMainWorld('hermes', {

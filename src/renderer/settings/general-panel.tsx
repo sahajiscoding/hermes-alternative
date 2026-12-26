@@ -202,6 +202,30 @@ export function GeneralPanel({ desktop, settings, chats }: { desktop: DesktopApi
       </div>
 
       <div className="border-b border-line pt-1 pb-5">
+        <p className="font-medium" id="background-mode">
+          Run in the background
+        </p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          Closing the window hides Hermes to the system tray instead of quitting, so scheduled tasks, phone
+          access and daemon agents keep running. Reopen Hermes from the tray icon, or quit it there for good.
+        </p>
+        <label className="mt-3 flex max-w-md cursor-pointer items-start gap-3 text-sm">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.backgroundMode)}
+            onChange={(event) => void call(() => desktop.updateSettings({ backgroundMode: event.target.checked }))}
+            className="mt-0.5 size-4 shrink-0 accent-blue"
+          />
+          <span>
+            Keep Hermes running in the tray when the window closes
+            <span className="mt-0.5 block text-xs text-muted">
+              On macOS the app already stays alive; this matters on Windows and Linux.
+            </span>
+          </span>
+        </label>
+      </div>
+
+      <div className="border-b border-line pt-1 pb-5">
         <p className="font-medium" id="web-search">
           Web search
         </p>

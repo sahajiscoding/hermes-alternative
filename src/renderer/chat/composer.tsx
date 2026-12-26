@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DropdownMenu } from 'radix-ui'
-import { ArrowUp, AudioLines, Bot, Check, ChevronDown, CircleHelp, Clock, Download, Eye, FileText, FolderOpen, GitBranch, ListChecks, Mic, Minimize2, Paperclip, Settings, Sparkles, Square, SquarePen, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, AudioLines, Bot, Check, ChevronDown, CircleHelp, Clock, Download, Eye, FileText, FolderOpen, GitBranch, ListChecks, Mic, Minimize2, Orbit, Paperclip, Settings, Sparkles, Square, SquarePen, WandSparkles, X } from 'lucide-react'
 import type { Attachment, ChatMode, SkillInfo } from '../../shared/types'
 import { MODES, modeInfo } from '../lib/models'
 import { cn } from '../lib/utils'
@@ -23,6 +23,7 @@ const COMMAND_ICONS = {
   tasks: Clock,
   diff: GitBranch,
   init: WandSparkles,
+  daemon: Orbit,
 } as const
 
 export type SlashIcon = keyof typeof COMMAND_ICONS
@@ -57,6 +58,9 @@ interface Props {
   /** Plan mode: read-only. The model explores and proposes, never writes or runs. */
   plan: boolean
   onPlanToggle: () => void
+  /** Daemon agent: keeps working toward a goal in the background, round by round. */
+  daemonOn?: boolean
+  onDaemonToggle?: () => void
   /** @-mentions into the chat's folder. Absent on phones and folderless chats. */
   mentionApi?: { list: () => Promise<string[]>; read: (path: string) => Promise<string> }
   /** Built-in `/` commands (plan, compact, new…). */
@@ -86,6 +90,8 @@ export function Composer({
   onStop,
   plan,
   onPlanToggle,
+  daemonOn,
+  onDaemonToggle,
   mentionApi,
   commands,
   loadSkills,
@@ -609,6 +615,25 @@ export function Composer({
           <ListChecks className="size-4" />
           <span className="max-sm:hidden">Plan</span>
         </button>
+        {onDaemonToggle && (
+          <button
+            type="button"
+            onClick={onDaemonToggle}
+            aria-pressed={Boolean(daemonOn)}
+            title={
+              daemonOn
+                ? 'Daemon agent is running: Hermes keeps working toward the goal in the background. Tap to stop it.'
+                : 'Daemon agent: give Hermes a goal and it keeps working on it in the background, round by round, until it is done or you stop it.'
+            }
+            className={cn(
+              'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:py-2',
+              daemonOn ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-line text-muted hover:text-ink',
+            )}
+          >
+            <Orbit className="size-4" />
+            <span className="max-sm:hidden">Daemon</span>
+          </button>
+        )}
         {onVoiceToggle && (
           <button
             type="button"

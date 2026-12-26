@@ -232,6 +232,7 @@ test('every tool offered to a model has a clear shape', () => {
     'semantic_search',
     'edit_image',
     'transcribe_audio',
+    'orchestrate',
     'browser_close',
   ])
   for (const tool of TOOLS) {

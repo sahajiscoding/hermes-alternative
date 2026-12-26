@@ -63,6 +63,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
     setPlan: (...args) => chat.setPlan(...args),
     forkConversation: (...args) => chat.forkConversation(...args),
     setConversationTags: (...args) => chat.setConversationTags(...args),
+    setDaemon: (...args) => chat.setDaemon(...args),
   }
 
   const desktopApi: DesktopApi = {
@@ -112,6 +113,7 @@ export function createApi({ store, chat, updater, phone, onSettings, pickFolder,
       return conversation && forPhoneConversation(conversation)
     },
     send: (input) => chat.send(input, 'phone'),
+    setDaemon: (id, goal) => chat.setDaemon(id, goal, 'phone'),
     editMessage: (...args) => chat.editMessage(...args, 'phone'),
     regenerate: (...args) => chat.regenerate(...args, 'phone'),
     // A paired phone may answer a waiting prompt only when the PC owner said so.
